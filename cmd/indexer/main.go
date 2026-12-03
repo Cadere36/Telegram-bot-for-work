@@ -134,9 +134,18 @@ func indexFile(ctx context.Context, st *store.Store, embedder *polza.Client, pat
 		}
 		batch := chunks[start:end]
 
-		embedCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		vectors, err := embedder.Embed(embedCtx, batch)
-		cancel()
+		var vectors [][]float32
+		var err error
+		for attempt := 1; attempt <= 4; attempt++ {
+			embedCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			vectors, err = embedder.Embed(embedCtx, batch)
+			cancel()
+			if err == nil {
+				break
+			}
+			log.Printf("  попытка %d, эмбеддинг кусков %d-%d: %v", attempt, start, end, err)
+			time.Sleep(time.Duration(attempt) * 5 * time.Second)
+		}
 		if err != nil {
 			return fmt.Errorf("эмбеддинг кусков %d-%d: %w", start, end, err)
 		}

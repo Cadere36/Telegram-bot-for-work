@@ -17,6 +17,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"pb-bot/internal/llm"
 )
 
 const apiURL = "https://polza.ai/api/v1/chat/completions"
@@ -142,4 +144,28 @@ func (c *Client) send(ctx context.Context, messages []message) (string, error) {
 	}
 
 	return parsed.Choices[0].Message.Content, nil
+}
+
+var _ llm.ChatClient = (*Client)(nil)
+
+
+func (c *Client) Chat(ctx context.Context, systemPrompt string, history []llm.Message) (string, error) {
+	messages := []message{{Role: "system", Content: systemPrompt}}
+
+	for _, m := range history {
+		if m.Role == "user" && len(m.Photo) > 0 {
+			dataURI := fmt.Sprintf("data:%s;base64,%s", m.MediaType, base64.StdEncoding.EncodeToString(m.Photo))
+			messages = append(messages, message{
+				Role: "user",
+				Content: []contentPart{
+					{Type: "text", Text: m.Text},
+					{Type: "image_url", ImageURL: &imageURL{URL: dataURI}},
+				},
+			})
+			continue
+		}
+		messages = append(messages, message{Role: m.Role, Content: m.Text})
+	}
+
+	return c.send(ctx, messages)
 }

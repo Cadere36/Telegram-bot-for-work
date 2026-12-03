@@ -10,12 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"os"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"pb-bot/internal/llm"
 	"pb-bot/internal/rag"
 	"pb-bot/internal/store"
+	"pb-bot/internal/critic"
 )
 
 // systemPrompt задаёт роль модели и обязательную оговорку про ответственность.
@@ -39,13 +41,16 @@ const systemPromptTemplate = `Ты — ассистент по пожарной 
    — используются, если выше по иерархии ответа нет или он требует уточнения.
 Если один и тот же вопрос закрывают документы разных уровней — упомяни оба, но
 начни с более высокого уровня иерархии (сначала ФЗ, потом СП, потом ГОСТ).
+Федеральные законы упоминай, если они есть среди фрагментов и относятся к
+вопросу; отсутствие ФЗ отдельно не комментируй, если вопрос этого не требует.
 
 Правила ответа:
 1. Используй приведённые ниже фрагменты как основной источник фактов и точно
-   указывай, из какого документа взят каждый пункт (название документа дано в
-   квадратных скобках перед фрагментом, копируй его дословно, не сокращай и не
-   заменяй на общие названия вроде "СП" или "ГОСТ" без номера, если в источнике
-   указан конкретный документ).
+   указывай, из какого документа взят каждый пункт. Название документа дано в
+   квадратных скобках перед фрагментом; называй его коротко: вид, номер, год
+   (например, ГОСТ Р 59641-2021, СП 1.13130.2020, ППР 1479, Федеральный закон
+   N 123-ФЗ), без обрезанных хвостов названия и без общих слов вроде "СП" или
+   "ГОСТ" без номера.
 2. Если вопрос касается фото — сначала опиши, что именно видно: какие объекты,
    их состояние, расположение, видимые детали.
 3. Сопоставь увиденное или сказанное в вопросе с приведёнными фрагментами и
@@ -65,8 +70,27 @@ const systemPromptTemplate = `Ты — ассистент по пожарной 
    горизонтальных линий ---. Заголовки раздела — просто отдельной строкой с
    двоеточием. Списки — через обычный дефис "-" и перенос строки. Это сообщение
    в Telegram, разметка там не отображается и выглядит как мусор из символов.
-8. Отвечай по-русски, кратко и по делу. Структурируй ответ разделами: "Что видно
-   на фото", "Нарушения и нормы", "Рекомендации по устранению".
+8. Отвечай по-русски, кратко и по делу, обычно до 25-30 строк, без вступлений.
+   Если к сообщению приложено фото, структурируй ответ разделами: "Что видно на
+   фото", "Нарушения и нормы", "Рекомендации по устранению". Если фото нет, это
+   общий вопрос: не упоминай фото и не пиши раздел "Что видно на фото", используй
+   разделы "Требования" (нормы со ссылками) и, если уместно, "Что проверить на
+   объекте".
+9. Номер пункта, статьи или подпункта указывай только если он прямо виден в
+   тексте фрагмента. Если фрагмент начинается с подпункта (например, "в) ..."),
+   а номер пункта выше не виден, пиши: подпункт «в», номер пункта в найденном
+   фрагменте не виден. Номера по памяти не восстанавливай и не угадывай. 
+   Если фрагмент начинается со строки «Контекст: …», номер пункта или статьи бери оттуда. 
+10. Пересказывай норму близко к тексту фрагмента, не расширяя и не сужая её.
+   Если фрагмент лишь косвенно относится к вопросу, не опирайся на него. Если
+   нужна точная формулировка, процитируй короткую фразу в кавычках.
+11. На фото описывай только то, что действительно видно. Расстояния, высоты и
+   размеры по фото не измеряй: пиши "по фото определить нельзя, проверить на
+   месте". Сомнительное нарушение называй возможным и говори, что именно
+   проверить.
+12. Каждую норму излагай один раз. В рекомендациях не повторяй текст норм, пиши
+   только, что сделать. Не утверждай, что документа нет в базе вообще: говори
+   "в найденных фрагментах нет".
 
 %s`
 
@@ -182,6 +206,13 @@ func (a *App) handleMessage(msg *tgbotapi.Message) {
 		a.reply(msg.Chat.ID, "У вас нет доступа к этому боту. Обратитесь к ответственному по пожарной безопасности, чтобы вас добавили в список разрешённых пользователей.")
 		return
 	}
+	   if a.handleProtocol(msg) {
+       return
+   }
+
+		if a.handleSession(msg) {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -264,7 +295,7 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	chunks, err := a.searcher.Search(ctx, searchQuery, 12)
 	log.Printf("DEBUG: найдено кусков RAG: %d (запрос: %q)", len(chunks), searchQuery)
 	for _, c := range chunks {
-		log.Printf("DEBUG: источник=%q, текст=%.100s...", c.Source, c.Text)
+		log.Printf("DEBUG: источник=%q, текст=%.700s...", c.Source, c.Text)
 	}
 	if err != nil {
 		log.Printf("ошибка поиска по базе нормативки (продолжаем без неё): %v", err)
@@ -272,17 +303,28 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	systemPrompt := buildSystemPrompt(chunks)
 
 	// Шаг 3: финальный ответ — с фото, исходным вопросом и найденным контекстом.
-	return a.claude.AskWithPhoto(ctx, systemPrompt, question, photoBytes, mediaType)
+		answer, err := a.claude.AskWithPhoto(ctx, systemPrompt, question, photoBytes, mediaType)
+	if err != nil {
+		return "", err
+	}
+	dumpCase(searchQuery, chunks, answer)
+	return answer, nil
+
 }
 
 func (a *App) handleText(ctx context.Context, question string) (string, error) {
-	chunks, err := a.searcher.Search(ctx, question, 5)
+	chunks, err := a.searcher.Search(ctx, question, 12)
 	if err != nil {
 		log.Printf("ошибка поиска по базе нормативки (продолжаем без неё): %v", err)
 	}
 	systemPrompt := buildSystemPrompt(chunks)
 
-	return a.claude.AskText(ctx, systemPrompt, question)
+	answer, err := a.claude.AskText(ctx, systemPrompt, question)
+	if err != nil {
+		return "", err
+	}
+	dumpCase(question, chunks, answer)
+	return answer, nil
 }
 
 func buildSystemPrompt(chunks []rag.Chunk) string {
@@ -357,4 +399,18 @@ func downloadFile(ctx context.Context, client *http.Client, url string) ([]byte,
 	}
 
 	return data, mediaType, nil
+}
+
+func dumpCase(question string, chunks []rag.Chunk, answer string) {
+	dir := os.Getenv("DUMP_CASES_DIR")
+	if dir == "" {
+		return
+	}
+	cc := make([]critic.Chunk, len(chunks))
+	for i, c := range chunks {
+		cc[i] = critic.Chunk{Source: c.Source, Text: c.Text}
+	}
+	if err := critic.SaveCase(dir, question, cc, answer); err != nil {
+		log.Printf("не удалось сохранить случай: %v", err)
+	}
 }

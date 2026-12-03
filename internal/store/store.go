@@ -37,11 +37,12 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// Migrate прогоняет минимальные миграции (создание таблиц), если их ещё нет.
-// Для MVP этого достаточно; при росте проекта стоит перейти на нормальный
-// инструмент миграций (goose, migrate).
+
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, schemaSQL)
+	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, sessionsSchemaSQL)
 	return err
 }
 
@@ -136,11 +137,13 @@ type ChunkResult struct {
 // вытеснял другие релевантные источники, на документ берётся не больше
 // maxPerDocument кусков.
 func (s *Store) SearchChunks(ctx context.Context, queryEmbedding []float32, topK int) ([]ChunkResult, error) {
-	const maxPerDocument = 2
+	const maxPerDocument = 4
 
 	rows, err := s.db.QueryContext(ctx, `
 		WITH ranked AS (
 			SELECT
+				c.id,
+				c.document_id,
 				d.title,
 				c.chunk_text,
 				c.embedding <=> $1::vector AS distance,
@@ -151,7 +154,7 @@ func (s *Store) SearchChunks(ctx context.Context, queryEmbedding []float32, topK
 			FROM document_chunks c
 			JOIN documents d ON d.id = c.document_id
 		)
-		SELECT title, chunk_text
+		SELECT id, document_id, title, chunk_text
 		FROM ranked
 		WHERE rn <= $3
 		ORDER BY distance
@@ -162,15 +165,49 @@ func (s *Store) SearchChunks(ctx context.Context, queryEmbedding []float32, topK
 	}
 	defer rows.Close()
 
-	var results []ChunkResult
+	type hit struct {
+		id, docID int64
+		r         ChunkResult
+	}
+	var hits []hit
 	for rows.Next() {
-		var r ChunkResult
-		if err := rows.Scan(&r.Source, &r.Text); err != nil {
+		var h hit
+		if err := rows.Scan(&h.id, &h.docID, &h.r.Source, &h.r.Text); err != nil {
 			return nil, err
 		}
-		results = append(results, r)
+		hits = append(hits, h)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	// Если фрагмент оборван на списке («...подразделяются на:», «1) вводный;»),
+	// подтягиваем следующий кусок того же документа (чанки вставляются по
+	// порядку, поэтому следующий — это ближайший больший id).
+	results := make([]ChunkResult, 0, len(hits))
+	for _, h := range hits {
+		if endsWithListMarker(h.r.Text) {
+			var next string
+			err := s.db.QueryRowContext(ctx, `
+				SELECT chunk_text FROM document_chunks
+				WHERE document_id = $1 AND id > $2
+				ORDER BY id LIMIT 1
+			`, h.docID, h.id).Scan(&next)
+			if err == nil {
+				h.r.Text += "\n" + next
+			}
+		}
+		results = append(results, h.r)
+	}
+	return results, nil
+}
+
+// endsWithListMarker сообщает, что текст обрывается на двоеточии или точке с
+// запятой — то есть список продолжается в следующем куске.
+func endsWithListMarker(text string) bool {
+	t := strings.TrimRight(text, " \t\r\n")
+	return strings.HasSuffix(t, ":") || strings.HasSuffix(t, ";")
 }
 
 // vectorLiteral форматирует вектор в текстовый вид, который pgvector понимает

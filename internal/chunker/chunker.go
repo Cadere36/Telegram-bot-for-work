@@ -1,60 +1,104 @@
-// Package chunker режет текст документа на куски подходящего размера для
-// эмбеддингов и последующего поиска.
+// Package chunker режет текст на куски для индексации.
+// Если кусок начинается не с заголовка статьи/пункта (например, с подпункта
+// «з)» или части «1)»), в начало добавляется строка «Контекст: …» с
+// заголовком родителя, чтобы по куску можно было назвать номер пункта.
 package chunker
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
-// Split разбивает текст на куски примерно по maxLen символов (рун, не байт —
-// это важно для кириллицы, где одна буква занимает 2 байта в UTF-8), стараясь
-// не разрывать абзацы (разделены \n). Если один абзац сам больше maxLen —
-// он режется грубо по длине, но по границам символов, а не байт, чтобы не
-// получить битую половину буквы на стыке кусков.
+var (
+	reArticle = regexp.MustCompile(`^(Статья|Глава|Раздел|Приложение)[\s\x{00A0}]+(N[\s\x{00A0}]*|№[\s\x{00A0}]*)?\d+`)
+	rePoint   = regexp.MustCompile(`^\d+(\.\d+)*\.[\s\x{00A0}]*\S|^\d+(\.\d+)+[\s\x{00A0}]+\S`)
+	reSub     = regexp.MustCompile(`^([а-яa-z]|\d+)\)[\s\x{00A0}]`)
+)
+
+const maxContextRunes = 150
+
+func cut(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// Split делит текст на куски не длиннее maxLen рун (без учёта строки
+// «Контекст:»), стараясь резать по границам абзацев.
 func Split(text string, maxLen int) []string {
-	paragraphs := strings.Split(text, "\n")
-
 	var chunks []string
-	var current strings.Builder
-	currentLen := 0 // длина текущего куска в рунах, не в байтах
+	var cur strings.Builder
+	curLen := 0
+	var article, point string
 
-	flush := func() {
-		if currentLen > 0 {
-			chunks = append(chunks, strings.TrimSpace(current.String()))
-			current.Reset()
-			currentLen = 0
+	context := func() string {
+		var parts []string
+		if article != "" {
+			parts = append(parts, article)
 		}
+		if point != "" {
+			parts = append(parts, point)
+		}
+		return strings.Join(parts, " | ")
 	}
 
-	for _, p := range paragraphs {
-		p = strings.TrimSpace(p)
+	flush := func() {
+		s := strings.TrimSpace(cur.String())
+		if s != "" {
+			chunks = append(chunks, s)
+		}
+		cur.Reset()
+		curLen = 0
+	}
+
+	add := func(p string, isHeader bool) {
+		if curLen == 0 && !isHeader {
+			if c := context(); c != "" {
+				cur.WriteString("Контекст: " + c + "\n")
+			}
+		}
+		cur.WriteString(p)
+		cur.WriteString("\n")
+		curLen += len([]rune(p)) + 1
+	}
+
+	for _, line := range strings.Split(text, "\n") {
+		p := strings.TrimSpace(line)
 		if p == "" {
 			continue
 		}
-		pRunes := []rune(p)
+		isHeader := false
+		switch {
+		case reArticle.MatchString(p):
+			article, point, isHeader = cut(p, maxContextRunes), "", true
+		case reSub.MatchString(p):
+			// подпункт — заголовок не обновляет
+		case rePoint.MatchString(p):
+			point, isHeader = cut(p, maxContextRunes), true
+		}
 
-		// Если абзац сам по себе длиннее лимита — режем его отдельно кусками,
-		// по рунам, чтобы не разорвать многобайтовый символ.
-		if len(pRunes) > maxLen {
-			flush()
-			for len(pRunes) > maxLen {
-				chunks = append(chunks, strings.TrimSpace(string(pRunes[:maxLen])))
-				pRunes = pRunes[maxLen:]
+		r := []rune(p)
+		if len(r) > maxLen {
+			if curLen > 0 {
+				flush()
 			}
-			if len(pRunes) > 0 {
-				current.WriteString(string(pRunes))
-				current.WriteString("\n")
-				currentLen = len(pRunes) + 1
+			for i := 0; i < len(r); i += maxLen {
+				end := i + maxLen
+				if end > len(r) {
+					end = len(r)
+				}
+				add(string(r[i:end]), isHeader && i == 0)
+				flush()
 			}
 			continue
 		}
-
-		if currentLen+len(pRunes)+1 > maxLen {
+		if curLen+len(r)+1 > maxLen && curLen > 0 {
 			flush()
 		}
-		current.WriteString(p)
-		current.WriteString("\n")
-		currentLen += len(pRunes) + 1
+		add(p, isHeader)
 	}
 	flush()
-
 	return chunks
 }
