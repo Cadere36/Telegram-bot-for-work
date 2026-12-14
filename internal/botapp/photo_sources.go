@@ -10,7 +10,11 @@ import (
 
 // ID имеют смысл только внутри одного ответа. Номер из перекрёстной
 // ссылки в середине абзаца сам по себе не становится основанием.
-type photoSources map[string]string
+type photoEvidence struct {
+	citation string
+	body     string
+}
+type photoSources map[string]photoEvidence
 
 var (
 	standardName = regexp.MustCompile(`^((?:СП\s+\d+(?:\.\d+)+(?:-\d{4})?|ГОСТ(?:\s+(?:Р|ИСО|МЭК|EN|IEC|ISO|ЕН))*\s+\d+(?:\.\d+)*[-–](?:\d{2}|\d{4})))(?:[.,_\s(]|$)`)
@@ -85,6 +89,9 @@ func (loc *photoLocation) read(line string, law bool) string {
 	return ""
 }
 
+// Каждый абзац относится только к своему заголовку. Ненумерованные
+// условия после двоеточия входят в тот же пункт. Для буквенных
+// подпунктов повторяем вводную строку, чтобы сохранить смысл запрета.
 func photoContext(chunks []rag.Chunk) (string, photoSources) {
 	refs := make(photoSources)
 	var out strings.Builder
@@ -95,44 +102,87 @@ func photoContext(chunks []rag.Chunk) (string, photoSources) {
 		}
 		law := strings.HasPrefix(name, "Федеральный закон")
 		var loc photoLocation
-		var body strings.Builder
-		before := len(refs)
-		lines := strings.Split(ch.Text, "\n")
-		for i, raw := range lines {
+		var active, intro, body string
+		flush := func() {
+			if active != "" && body != "" && !strings.HasSuffix(body, ":") {
+				id := fmt.Sprintf("R%d", len(refs)+1)
+				refs[id] = photoEvidence{name + ", " + active, body}
+				fmt.Fprintf(&out, "\n[%s] [%s]\n%s\n", id, name, body)
+			}
+			active, body = "", ""
+		}
+		for _, raw := range strings.Split(ch.Text, "\n") {
 			line := strings.Join(strings.Fields(raw), " ")
 			if line == "" {
 				continue
 			}
 			parts := []string{line}
 			if rest, ok := strings.CutPrefix(line, "Контекст: "); ok {
-				loc = photoLocation{}
+				flush()
+				loc, intro = photoLocation{}, ""
 				parts = strings.Split(rest, " | ")
 			}
 			for _, part := range parts {
-				location := loc.read(part, law)
-				if strings.HasSuffix(part, "…") || strings.ContainsRune(part, '�') {
+				sub := subHead.MatchString(part)
+				header := pointHead.MatchString(part) || articleHead.MatchString(part) || sectionHead.MatchString(part)
+				if header || sub {
+					flush()
+				}
+				if header {
+					intro = ""
+				}
+				if strings.HasSuffix(part, "…") || strings.ContainsRune(part, '�') ||
+					strings.Contains(part, "Утратил силу") || strings.Contains(part, "Утратила силу") || strings.Contains(part, "Утратило силу") {
 					loc = photoLocation{}
+					active, body, intro = "", "", ""
 					continue
 				}
-				if strings.Contains(part, "Утратил силу") || strings.Contains(part, "Утратила силу") || strings.Contains(part, "Утратило силу") {
-					loc = photoLocation{}
-					continue
+				if label := loc.read(part, law); label != "" {
+					active, body = label, part
+					if sub && intro != "" {
+						body = intro + "\n" + part
+					}
+					if header && strings.HasSuffix(part, ":") {
+						intro = part
+					}
+				} else if !sub && !header && active != "" {
+					body += "\n" + part
 				}
-				// Вводная строка перечня задаёт родителя. Ссылаться
-				// нужно на конкретную букву, в которой есть требование.
-				// Для немаркированного перечня с тире сохраняем сам пункт.
-				hasBullet := i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "- ")
-				if location != "" && (!strings.HasSuffix(part, ":") || hasBullet) {
-					id := fmt.Sprintf("R%d", len(refs)+1)
-					refs[id] = name + ", " + location
-					body.WriteString("[" + id + "] ")
-				}
-				body.WriteString(part + "\n")
 			}
 		}
-		if len(refs) > before {
-			out.WriteString("\n[" + name + "]\n" + body.String())
-		}
+		flush()
 	}
 	return out.String(), refs
+}
+
+// Числа с единицами (включая проценты) сверяем с выбранными абзацами,
+// исключая номера пунктов, даты правок и соседние фрагменты.
+var measure = regexp.MustCompile(`(\d+(?:[.,]\d+)?\s*(?:%|мм|см|м²|м³|м2|м3|мин|сек|кг|кВт|м|ч))(?:$|[^\p{L}\d])`)
+
+func measures(s string) []string {
+	var values []string
+	for _, match := range measure.FindAllStringSubmatch(s, -1) {
+		value := match[1]
+		values = append(values, strings.ReplaceAll(strings.Join(strings.Fields(value), ""), ",", "."))
+	}
+	return values
+}
+
+func (refs photoSources) supports(ids []string, text string) bool {
+	bounds := measures(text)
+	if len(bounds) == 0 {
+		return true
+	}
+	known := map[string]bool{}
+	for _, id := range ids {
+		for _, value := range measures(refs[id].body) {
+			known[value] = true
+		}
+	}
+	for _, v := range bounds {
+		if !known[v] {
+			return false
+		}
+	}
+	return true
 }

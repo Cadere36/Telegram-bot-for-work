@@ -110,7 +110,7 @@ func matchesPrefix(tokens []string, i int, prefix string) bool {
 		return !strings.HasPrefix(word, "дверц")
 	case "проем":
 		// В потолке может быть проём под коммуникации.
-		for _, t := range tokens[max(0, i-8):min(len(tokens), i+4)] {
+		for _, t := range tokens {
 			if strings.HasPrefix(t, "потол") {
 				return false
 			}
@@ -127,7 +127,7 @@ func matchesPrefix(tokens []string, i int, prefix string) bool {
 			return false
 		}
 		// «Полотно в коробке», «от коробки до доводчика».
-		if word == "коробке" || word == "коробки" && i > 0 && tokens[i-1] == "от" {
+		if word == "коробке" || word == "коробки" && i > 0 && (tokens[i-1] == "от" || tokens[i-1] == "угла" || tokens[i-1] == "угол") {
 			return false
 		}
 	}

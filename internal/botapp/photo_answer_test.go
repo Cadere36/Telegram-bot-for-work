@@ -21,7 +21,7 @@ func TestPhotoSources(t *testing.T) {
 		{Source: "Пожарные стандарты", Text: "99. Нет точного обозначения."},
 	}
 	body, refs := photoContext(chunks)
-	if !strings.Contains(body, "[R1] б)") || !strings.Contains(body, "[R3] 28.") || !strings.Contains(body, "Исключения.") {
+	if !strings.Contains(body, "[R1] [ППР РФ № 1479]\n27. Общие условия:\nб)") || !strings.Contains(body, "[R3] [ППР РФ № 1479]\n28.") || !strings.Contains(body, "Исключения.") {
 		t.Fatal(body)
 	}
 	want := map[string]string{
@@ -40,8 +40,8 @@ func TestPhotoSources(t *testing.T) {
 		t.Fatalf("%v", refs)
 	}
 	for id, v := range want {
-		if refs[id] != v {
-			t.Errorf("%s %s != %s", id, refs[id], v)
+		if refs[id].citation != v {
+			t.Errorf("%s %s != %s", id, refs[id].citation, v)
 		}
 	}
 	if got := photoSourceName(chunks[3].Source); got != "ГОСТ Р 59642-2021" {
@@ -57,7 +57,7 @@ func TestPhotoPromptEvidence(t *testing.T) {
 			}
 		}
 		prompt, refs, err := photoPrompt([]rag.Chunk{{Source: "ППР 1479", Text: "Контекст: 27. Вводная строка:\nб) условие."}}, session)
-		if err != nil || !strings.Contains(prompt, "[R1] б)") || len(refs) != 1 || strings.Contains(prompt, "Сессия.") != session {
+		if err != nil || !strings.Contains(prompt, "[R1] [ППР РФ № 1479]\n27. Вводная строка:\nб)") || len(refs) != 1 || strings.Contains(prompt, "Сессия.") != session {
 			t.Fatal(prompt, refs, err)
 		}
 	}
@@ -65,7 +65,7 @@ func TestPhotoPromptEvidence(t *testing.T) {
 
 func photoJSON(t *testing.T, items ...photoItem) string {
 	t.Helper()
-	raw, err := json.Marshal(photoResult{Items: items, Question: "Каково назначение двери?"})
+	raw, err := json.Marshal(map[string]any{"items": items, "question": "Каково назначение двери?"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func photoJSON(t *testing.T, items ...photoItem) string {
 }
 
 func TestPhotoAnswer(t *testing.T) {
-	refs := photoSources{"R1": "ППР РФ № 1479, подп. «б» п. 27", "R2": "ППР РФ № 1479, п. 28"}
+	refs := photoSources{"R1": {citation: "ППР РФ № 1479, подп. «б» п. 27"}, "R2": {citation: "ППР РФ № 1479, п. 28"}}
 	item := photoItem{Fact: "Часть прохода занята.", Condition: "Если это путь эвакуации, учитывать исключения.", Rule: "Суть требования.", Refs: []string{"R1", "R2", "R1"}, Action: "Проверить на месте."}
 	missing := photoItem{Fact: "На стене прибор.", Condition: "Неизвестен тип."}
 	raw := photoJSON(t, item, missing)
@@ -82,7 +82,7 @@ func TestPhotoAnswer(t *testing.T) {
 		if err != nil || strings.Contains(answer, "?") != session || strings.Contains(answer, "R1") {
 			t.Fatal(answer, err)
 		}
-		for _, part := range []string{item.Fact, item.Condition, item.Rule, item.Action, refs["R1"], refs["R2"], missing.Fact, missing.Condition, "нет прямого основания", assessmentNote} {
+		for _, part := range []string{item.Fact, item.Condition, item.Rule, item.Action, refs["R1"].citation, refs["R2"].citation, missing.Fact, missing.Condition, "нет прямого основания", assessmentNote} {
 			if strings.Count(answer, part) != 1 {
 				t.Errorf("потеря или дубль %q: %s", part, answer)
 			}
@@ -92,13 +92,13 @@ func TestPhotoAnswer(t *testing.T) {
 	long := item
 	long.Condition = strings.Repeat("важное условие. ", 360) + "последнее исключение."
 	answer, err := photoAnswer(photoJSON(t, long), refs, false)
-	if err != nil || !strings.Contains(answer, long.Condition) || !strings.Contains(answer, refs["R2"]) || len(splitReply(answer)) < 2 {
+	if err != nil || !strings.Contains(answer, long.Condition) || !strings.Contains(answer, refs["R2"].citation) || len(splitReply(answer)) < 2 {
 		t.Fatal(err)
 	}
 }
 
 func TestPhotoRejectsBrokenFindings(t *testing.T) {
-	refs := photoSources{"R1": "документ, п. 27"}
+	refs := photoSources{"R1": {citation: "документ, п. 27"}}
 	item := photoItem{Fact: "Признак.", Condition: "Условие.", Rule: "Требование.", Refs: []string{"R1"}, Action: "Осмотр."}
 	for _, mutate := range []func(*photoItem){
 		func(x *photoItem) { x.Refs = []string{"R1", "R98"} },
@@ -116,7 +116,7 @@ func TestPhotoRejectsBrokenFindings(t *testing.T) {
 			t.Fatal(answer, err)
 		}
 		answer, err := photoAnswer(photoJSON(t, item, bad), refs, false)
-		if err != nil || strings.Count(answer, refs["R1"]) != 1 || !strings.Contains(answer, "Оценка неполная") || strings.Contains(answer, "999") {
+		if err != nil || strings.Count(answer, refs["R1"].citation) != 1 || !strings.Contains(answer, "Оценка неполная") || strings.Contains(answer, "999") {
 			t.Fatal(answer, err)
 		}
 	}
@@ -124,5 +124,36 @@ func TestPhotoRejectsBrokenFindings(t *testing.T) {
 		if ans, err := photoAnswer(raw, refs, true); ans != "" || err == nil {
 			t.Fatal(raw)
 		}
+	}
+}
+
+func TestPhotoUnnumberedList(t *testing.T) {
+	_, refs := photoContext([]rag.Chunk{
+		{Source: "СП 484.1311500.2020", Text: "Контекст: 6.6.6 Предыдущая норма.\n6.6.7 Условия:\nдоля от 40 %;\nразмер более 10 мм.\n6.6.8 Следующий раздел."},
+	})
+	if len(refs) != 3 || refs["R2"].citation != "СП 484.1311500.2020, п. 6.6.7" || strings.Contains(refs["R1"].body, "40") || strings.Contains(refs["R2"].body, "6.6.8") {
+		t.Fatal(refs)
+	}
+	item := photoItem{Fact: "Наблюдение.", Condition: "Условиe.", Rule: "Проверить 40% и 10 мм.", Refs: []string{"R1"}, Action: "Сверить."}
+	if _, ok := item.format(refs); ok {
+		t.Fatal("числа из другого пункта")
+	}
+	item.Refs = []string{"[R2]"}
+	if s, ok := item.format(refs); !ok || !strings.Contains(s, "п. 6.6.7") {
+		t.Fatal(s)
+	}
+	for _, bad := range []string{"41 %", "110 мм", "0,40 %", "10 м", "10 см"} {
+		item.Rule = bad
+		if _, ok := item.format(refs); ok {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestPhotoBadItemDoesNotHideOthers(t *testing.T) {
+	refs := photoSources{"R1": {citation: "Документ, п. 12"}}
+	s, err := photoAnswer(`{"items":[{"fact":"Факт","condition":"Условие","rule":"Требование","refs":["R1"],"action":"Действие"},{"refs":42}]}`, refs, false)
+	if err != nil || !strings.Contains(s, "п. 12") || !strings.Contains(s, "Оценка неполная") {
+		t.Fatal(s, err)
 	}
 }
