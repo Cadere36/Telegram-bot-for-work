@@ -41,21 +41,26 @@ type result struct {
 	Categories     int    `json:"categories"`
 	photo
 	botapp.PhotoReview
-	Model         string   `json:"model"`
-	DurationMS    int64    `json:"duration_ms"`
-	DescriptionMS int64    `json:"description_ms"`
-	EmbeddingMS   int64    `json:"embedding_ms"`
-	SQLMS         int64    `json:"sql_ms"`
-	GenerationMS  int64    `json:"generation_ms"`
-	CostRub       *float64 `json:"cost_rub"`
-	Calls         int      `json:"calls"`
-	Error         string   `json:"error,omitempty"`
+	Model            string   `json:"model"`
+	DurationMS       int64    `json:"duration_ms"`
+	DescriptionMS    int64    `json:"description_ms"`
+	EmbeddingMS      int64    `json:"embedding_ms"`
+	SQLMS            int64    `json:"sql_ms"`
+	GenerationMS     int64    `json:"generation_ms"`
+	CostRub          *float64 `json:"cost_rub"`
+	Calls            int      `json:"calls"`
+	PricedCalls      int      `json:"priced_calls"`
+	KnownCostRub     float64  `json:"known_cost_rub"`
+	PromptTokens     int      `json:"prompt_tokens"`
+	CompletionTokens int      `json:"completion_tokens"`
+	Error            string   `json:"error,omitempty"`
 }
 
 func main() {
 	dir := flag.String("dir", "", "папка с фотографиями")
 	limit := flag.Int("limit", 5, "максимальное количество разных снимков")
 	run := flag.Bool("run", false, "отправить снимки и контекст в Polza, расходует баланс")
+	keepGoing := flag.Bool("keep-going", false, "после ошибки анализа продолжать с новым снимком без повторов")
 	out := flag.String("out", "", "новый файл JSONL для результатов анализа")
 	flag.Parse()
 	if *dir == "" || *limit < 1 || (*run && *out == "") {
@@ -74,7 +79,7 @@ func main() {
 		fmt.Println("Локальная проверка завершена. Вызовов API: 0.")
 		return
 	}
-	if err := runBatch(photos, *out); err != nil {
+	if err := runBatch(photos, *out, *keepGoing); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -121,7 +126,7 @@ func collect(dir string, limit int) ([]photo, error) {
 	return photos, err
 }
 
-func runBatch(photos []photo, out string) error {
+func runBatch(photos []photo, out string, keepGoing bool) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -147,6 +152,7 @@ func runBatch(photos []photo, out string) error {
 	}
 	defer file.Close()
 	encoder := json.NewEncoder(file)
+	failed := 0
 	for _, p := range photos {
 		data, err := os.ReadFile(p.Path)
 		if err != nil {
@@ -163,8 +169,15 @@ func runBatch(photos []photo, out string) error {
 			return syncErr
 		}
 		if err != nil {
-			return fmt.Errorf("остановка на файле %s: %w", filepath.Base(p.Path), err)
+			if !keepGoing {
+				return fmt.Errorf("остановка на файле %s: %w", filepath.Base(p.Path), err)
+			}
+			failed++
+			log.Printf("не удалось обработать %s", filepath.Base(p.Path))
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("ошибки анализа на %d из %d снимков, подробности в журнале", failed, len(photos))
 	}
 	return nil
 }
@@ -177,7 +190,8 @@ func analyze(app *botapp.App, p photo, data []byte, model string) (result, error
 	review, err := app.AnalyzePhoto(ctx, botapp.DefaultPhotoQuestion, data, p.MediaType)
 	entry := result{SearchMode: m.SearchMode, LexicalMS: m.Lexical.Milliseconds(), SemanticFailed: m.SemanticFailed, Categories: m.Categories, photo: p, PhotoReview: review, Model: model, DurationMS: time.Since(m.Started).Milliseconds(),
 		DescriptionMS: m.Photo.Milliseconds(), EmbeddingMS: m.Embedding.Milliseconds(), SQLMS: m.SQL.Milliseconds(),
-		GenerationMS: m.Generation.Milliseconds(), Calls: m.Calls}
+		GenerationMS: m.Generation.Milliseconds(), Calls: m.Calls, PricedCalls: m.PricedCalls, KnownCostRub: m.CostRub,
+		PromptTokens: m.PromptTokens, CompletionTokens: m.CompletionTokens}
 	if m.PricedCalls == m.Calls {
 		entry.CostRub = &m.CostRub
 	}
