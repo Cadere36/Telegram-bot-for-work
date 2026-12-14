@@ -179,7 +179,7 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 			a.reply(chatID, "Пришлите текст или фото.")
 			return
 		}
-		question = "Проверь фото на соответствие требованиям пожарной безопасности и укажи возможные нарушения."
+		question = DefaultPhotoQuestion
 	}
 
 	a.sendTyping(chatID)

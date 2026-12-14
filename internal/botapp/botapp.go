@@ -240,7 +240,7 @@ func (a *App) handleMessage(msg *tgbotapi.Message) {
 			a.reply(msg.Chat.ID, "Пришлите текстовый вопрос или фотографию.")
 			return
 		}
-		question = "Проверь фото на соответствие требованиям пожарной безопасности и укажи возможные нарушения."
+		question = DefaultPhotoQuestion
 	}
 
 	a.sendTyping(msg.Chat.ID)
@@ -276,6 +276,15 @@ func (a *App) handleMessage(msg *tgbotapi.Message) {
 	}
 }
 
+const DefaultPhotoQuestion = "Проверь фото на соответствие требованиям пожарной безопасности и укажи возможные нарушения."
+
+// PhotoReview сохраняет исходную выдачу поиска для проверки ответа специалистом.
+type PhotoReview struct {
+	SearchQuery string      `json:"query"`
+	Chunks      []rag.Chunk `json:"chunks"`
+	Answer      string      `json:"answer"`
+}
+
 func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question string) (string, error) {
 	// Берём фото наибольшего размера (последний элемент среза).
 	photoSize := msg.Photo[len(msg.Photo)-1]
@@ -284,6 +293,17 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	if err != nil {
 		return "", err
 	}
+	review, err := a.AnalyzePhoto(ctx, question, photoBytes, mediaType)
+	if err != nil {
+		return "", err
+	}
+	dumpCase(review.SearchQuery, review.Chunks, review.Answer)
+	return review.Answer, nil
+}
+
+// AnalyzePhoto выполняет разовую проверку для Telegram и пакетного теста.
+func (a *App) AnalyzePhoto(ctx context.Context, question string, photoBytes []byte, mediaType string) (PhotoReview, error) {
+	var review PhotoReview
 
 	// Шаг 1: отдельным быстрым запросом узнаём, что вообще изображено на фото.
 	// Дефолтный текст вопроса ("проверь фото на соответствие...") слишком общий
@@ -291,7 +311,7 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	// сначала получить конкретные термины (пожарный кран, шкаф и т.п.).
 	description, descErr := a.describePhoto(ctx, photoBytes, mediaType)
 	if descErr != nil {
-		return "", descErr
+		return review, descErr
 	}
 
 	// Шаг 2: ищем нормативку по описанию + исходному вопросу (если коллега
@@ -301,10 +321,12 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 		searchQuery = description + "\n" + question
 	}
 
+	review.SearchQuery = searchQuery
 	chunks, err := a.lookup(ctx, searchQuery, 12)
 	if err != nil {
-		return "", err
+		return review, err
 	}
+	review.Chunks = chunks
 	prompt := buildSystemPrompt(chunks, standaloneRules)
 
 	// Шаг 3: финальный ответ — с фото, исходным вопросом и найденным контекстом.
@@ -312,11 +334,10 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	answer, err := a.claude.AskWithPhoto(ctx, prompt, question, photoBytes, mediaType)
 	metrics.From(ctx).Generation = time.Since(start)
 	if err != nil {
-		return "", err
+		return review, err
 	}
-	answer = standaloneAnswer(answer)
-	dumpCase(searchQuery, chunks, answer)
-	return answer, nil
+	review.Answer = standaloneAnswer(answer)
+	return review, nil
 }
 
 func (a *App) handleText(ctx context.Context, question string) (string, error) {
