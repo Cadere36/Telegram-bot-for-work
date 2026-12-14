@@ -82,13 +82,56 @@ func matches(tokens []string, pattern string) bool {
 next:
 	for i := 0; i+len(ps) <= len(tokens); i++ {
 		for j, p := range ps {
-			if !strings.HasPrefix(tokens[i+j], p) {
+			if !matchesPrefix(tokens, i+j, p) {
 				continue next
 			}
 		}
 		return true
 	}
 	return false
+}
+
+// Для коротких корней учитываем омонимы, иначе «проходит кабель» и
+// «дверная коробка» поднимают в выдаче правила о загромождении путей.
+// Полный текст остаётся доступен лексическому и векторному поиску.
+func matchesPrefix(tokens []string, i int, prefix string) bool {
+	word := tokens[i]
+	if !strings.HasPrefix(word, prefix) {
+		return false
+	}
+	switch prefix {
+	case "проход":
+		switch word {
+		case "проход", "прохода", "проходу", "проходом", "проходе", "проходы", "проходов", "проходам", "проходами", "проходах":
+			return true
+		}
+		return false
+	case "двер":
+		return !strings.HasPrefix(word, "дверц")
+	case "проем":
+		// В потолке может быть проём под коммуникации.
+		for _, t := range tokens[max(0, i-8):min(len(tokens), i+4)] {
+			if strings.HasPrefix(t, "потол") {
+				return false
+			}
+		}
+	case "коробк":
+		if i > 0 {
+			for _, stem := range []string{"дверн", "распределит", "распаеч", "монтажн", "клеммн", "соединительн"} {
+				if strings.HasPrefix(tokens[i-1], stem) {
+					return false
+				}
+			}
+		}
+		if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "двер") {
+			return false
+		}
+		// «Полотно в коробке», «от коробки до доводчика».
+		if word == "коробке" || word == "коробки" && i > 0 && tokens[i-1] == "от" {
+			return false
+		}
+	}
+	return true
 }
 
 var channelNames = strings.NewReplacer("ё", "е", "кабель-канал", "короб", "кабель–канал", "короб", "кабельный канал", "короб", "кабель канал", "короб")

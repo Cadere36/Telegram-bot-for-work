@@ -77,3 +77,30 @@ func TestCatalogWithVector(t *testing.T) {
 		t.Fatal(got, err, m)
 	}
 }
+
+func TestEgressFalseMatches(t *testing.T) {
+	c, err := parseCatalog(builtIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"Подвесной потолок открыт, виден пустой проём. Свисают кабели. Шкаф с дверцей. На передней панели индикатор. Ниже проходит кабель-канал. На полу предмет.", false},
+		{"Дверное полотно в коробке, слева от коробки трещина. Отсоединена тяга доводчика.", false},
+		{"Дверная коробка и доводчик", false},
+		{"У двери распределительная коробка", false},
+		{"Дверца шкафа, на панели лампочка", false},
+		{"Вдоль стены проходят провода, рядом предметы", false},
+		{"В проходах стоят коробки", true},
+		{"Картонная коробка у двери", true},
+		{"Дверная коробка, к двери прислонены панели", true},
+		{"Дверца открыта, коробки загромождают проход", true},
+	} {
+		_, ids := c.find(observations(tc.query))
+		if got := slices.Contains(ids, "door-objects") || slices.Contains(ids, "way-objects"); got != tc.want {
+			t.Errorf("%s: %v", tc.query, ids)
+		}
+	}
+}
