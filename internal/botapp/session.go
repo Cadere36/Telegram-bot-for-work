@@ -26,18 +26,17 @@ const helpText = `Я помощник по пожарной безопаснос
 
 Без сессии каждое сообщение - отдельный вопрос: пришлите фото или напишите вопрос.
 
-Сессия нужна, когда хочется задавать уточняющие вопросы по одному и тому же фото:
-/startsession - начать сессию (я буду помнить весь разговор)
+Чтобы обсуждать один вопрос или фото в нескольких сообщениях, сначала начните сессию.
+/startsession - начать диалог с контекстом
 /endsession - закончить сессию
 
 Сессия закрывается сама, если молчать больше 30 минут.`
 
-// sessionPromptAddon дописывается к системному промпту внутри сессии, чтобы
-// модель не пересказывала весь разбор заново на каждый уточняющий вопрос.
-const sessionPromptAddon = `
-
-Режим сессии: ты ведёшь диалог с коллегой, предыдущие сообщения видны выше.
-Учитывай их. На уточняющий вопрос отвечай по существу, не повторяя заново весь
+const sessionRules = `Режим сессии. Учитывай историю диалога.
+Если для выбора применимой нормы не хватает характеристики объекта,
+задай один конкретный уточняющий вопрос. Если пользователь уже сообщил
+нужные сведения или в источниках нет самого требования, не переспрашивай.
+На уточняющий вопрос отвечай по существу, не повторяя заново весь
 разбор фото. Полную структуру (что видно, нарушения и нормы, рекомендации)
 давай только для первичной оценки нового фото. Правила про ссылки на документы
 и финальную оговорку остаются в силе.`
@@ -231,7 +230,7 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 		return
 	}
 
-	systemPrompt := buildSystemPrompt(chunks) + sessionPromptAddon
+	prompt := buildSystemPrompt(chunks, sessionRules)
 
 	messages := a.buildSessionHistory(ctx, history, hasPhoto)
 	messages = append(messages, llm.Message{
@@ -242,7 +241,7 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 	})
 
 	start := time.Now()
-	answer, err := chat.Chat(ctx, systemPrompt, messages)
+	answer, err := chat.Chat(ctx, prompt, messages)
 	m.Generation = time.Since(start)
 	if !a.deliver(ctx, chatID, answer, err) {
 		return

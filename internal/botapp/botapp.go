@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,10 +25,9 @@ import (
 	"pb-bot/internal/store"
 )
 
-// systemPrompt задаёт роль модели и обязательную оговорку про ответственность.
-// Это отдельная константа (а не часть пользовательского текста), чтобы коллеги
-// не могли случайно или намеренно переопределить правила ответа своим сообщением.
-const systemPromptTemplate = `Ты — ассистент по пожарной безопасности (ПБ) в организации.
+const assessmentNote = "Это предварительная оценка, не акт проверки. Финальное заключение — за ответственным по ПБ."
+
+const systemPrompt = `Ты — ассистент по пожарной безопасности (ПБ) в организации.
 Твоя задача — анализировать фото объектов и отвечать на вопросы коллег, опираясь
 в первую очередь на приведённые ниже фрагменты нормативных документов — это
 результат поиска по реальной базе нормативки организации.
@@ -67,10 +67,8 @@ const systemPromptTemplate = `Ты — ассистент по пожарной 
    должны быть практическими и краткими, без общих фраз вроде "устранить нарушение".
 5. Подтверждай каждый нормативный вывод только приведёнными фрагментами.
    Если основания нет, скажи, какой информации не хватает. Не додумывай
-   требования, номера и редакции. Если применимость нормы зависит от
-   характеристики объекта, задай один конкретный уточняющий вопрос.
-6. Обязательно заверши ответ фразой: "Это предварительная оценка, не акт
-   проверки. Финальное заключение — за ответственным по ПБ."
+   требования, номера и редакции. Для каждого вывода укажи условия применимости.
+6. Обязательно заверши ответ фразой: "` + assessmentNote + `"
 7. ПИШИ ОБЫЧНЫМ ТЕКСТОМ БЕЗ MARKDOWN-РАЗМЕТКИ: никаких **, ##, таблиц через |,
    горизонтальных линий ---. Заголовки раздела — просто отдельной строкой с
    двоеточием. Списки — через обычный дефис "-" и перенос строки. Это сообщение
@@ -95,9 +93,16 @@ const systemPromptTemplate = `Ты — ассистент по пожарной 
    проверить.
 12. Каждую норму излагай один раз. В рекомендациях не повторяй текст норм, пиши
    только, что сделать. Не утверждай, что документа нет в базе вообще: говори
-   "в найденных фрагментах нет".
+   "в найденных фрагментах нет".`
 
-%s`
+const standaloneRules = `Разовая консультация. Каждое сообщение обрабатывается отдельно.
+Дай законченный ответ без встречных вопросов и просьб что-либо уточнить.
+Если возможны разные трактовки, приведи подтверждённые варианты отдельно
+и явно укажи, к какому оборудованию или объекту относится каждый вывод.
+Не выбирай вариант за пользователя. Если данных мало, назови недостающие
+сведения утвердительно, без приглашения продолжить диалог.
+Отвечай только по предмету запроса. Для вопроса о периодичности начни
+со сроков и оснований. Опусти описание процедуры, если о ней не спрашивали.`
 
 // descriptionSystemPrompt используется для отдельного, короткого запроса к
 // модели — только чтобы понять, что изображено на фото, без анализа норм.
@@ -300,15 +305,16 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	if err != nil {
 		return "", err
 	}
-	systemPrompt := buildSystemPrompt(chunks)
+	prompt := buildSystemPrompt(chunks, standaloneRules)
 
 	// Шаг 3: финальный ответ — с фото, исходным вопросом и найденным контекстом.
 	start := time.Now()
-	answer, err := a.claude.AskWithPhoto(ctx, systemPrompt, question, photoBytes, mediaType)
+	answer, err := a.claude.AskWithPhoto(ctx, prompt, question, photoBytes, mediaType)
 	metrics.From(ctx).Generation = time.Since(start)
 	if err != nil {
 		return "", err
 	}
+	answer = standaloneAnswer(answer)
 	dumpCase(searchQuery, chunks, answer)
 	return answer, nil
 }
@@ -318,14 +324,15 @@ func (a *App) handleText(ctx context.Context, question string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	systemPrompt := buildSystemPrompt(chunks)
+	prompt := buildSystemPrompt(chunks, standaloneRules)
 
 	start := time.Now()
-	answer, err := a.claude.AskText(ctx, systemPrompt, question)
+	answer, err := a.claude.AskText(ctx, prompt, question)
 	metrics.From(ctx).Generation = time.Since(start)
 	if err != nil {
 		return "", err
 	}
+	answer = standaloneAnswer(answer)
 	dumpCase(question, chunks, answer)
 	return answer, nil
 }
@@ -366,7 +373,7 @@ func (a *App) lookup(ctx context.Context, question string, topK int) ([]rag.Chun
 func errorMessage(err error) string {
 	switch {
 	case errors.Is(err, errNoEvidence):
-		return "В базе не нашлось фрагментов с источником для ответа. Уточните вопрос или укажите документ и пункт."
+		return "В базе не нашлось фрагментов с источником для ответа. Для нового поиска сформулируйте вопрос целиком в одном сообщении. Если известны документ и пункт, добавьте их к вопросу."
 	case errors.Is(err, errSearch):
 		return "Сейчас не удалось проверить нормативную базу. Повторите запрос позже."
 	case errors.Is(err, context.DeadlineExceeded):
@@ -383,8 +390,25 @@ func (a *App) describePhoto(ctx context.Context, photo []byte, mediaType string)
 	return description, err
 }
 
-func buildSystemPrompt(chunks []rag.Chunk) string {
-	return strings.Replace(systemPromptTemplate, "%s", rag.BuildContext(chunks), 1)
+func buildSystemPrompt(chunks []rag.Chunk, rules string) string {
+	return systemPrompt + "\n\n" + rules + "\n\n" + rag.BuildContext(chunks)
+}
+
+// Модель иногда дописывает просьбу уточнить детали прямо перед оговоркой.
+// Ограничиваем обработку последним предложением, сохраняя текст и ссылки выше.
+var finalClarification = regexp.MustCompile(`(?i)(?:^|[.!?]\s+|\n)([ \t]*(?:[-–—•]\s*)?(?:(?:для (?:точного )?ответа[ ,]+)?уточните[ ,:][^.!?\n]*[.!]?|[^.!?\n]+\?))\s*$`)
+
+func standaloneAnswer(answer string) string {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(answer), assessmentNote))
+	match := finalClarification.FindStringSubmatchIndex(body)
+	if match == nil {
+		return answer
+	}
+	prefix := strings.TrimSpace(body[:match[2]])
+	if prefix == "" {
+		prefix = "Для точного вывода недостаточно данных. В новом сообщении укажите исходный вопрос и условия на объекте вместе."
+	}
+	return prefix + "\n\n" + assessmentNote
 }
 
 func (a *App) sendTyping(chatID int64) {
