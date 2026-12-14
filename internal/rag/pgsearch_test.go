@@ -99,3 +99,14 @@ func TestFusionBounds(t *testing.T) {
 		t.Fatal("общие слова")
 	}
 }
+func TestNoDuplicateContinuation(t *testing.T) {
+	list := []store.ChunkResult{
+		{Source: "А", Text: "27. Путь\n28. Оборудование"},
+		{Source: "А", Text: "28. Оборудование"},
+		{Source: "Б", Text: "28. Оборудование"},
+	}
+	got := fuse(12, list)
+	if len(got) != 2 || got[1].Source != "Б" {
+		t.Fatal(got)
+	}
+}

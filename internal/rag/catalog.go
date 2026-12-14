@@ -91,10 +91,14 @@ next:
 	return false
 }
 
+var channelNames = strings.NewReplacer("ё", "е", "кабель-канал", "короб", "кабель–канал", "короб", "кабельный канал", "короб", "кабель канал", "короб")
+
 func (c catalog) find(s string) ([]store.TextQuery, []string) {
 	var qs []store.TextQuery
 	var ids []string
-	tokens := words(strings.ReplaceAll(s, "ё", "е"))
+	// Кабель-канал виден и без проводов. Не добавляем по нему тему прокладки.
+	s = channelNames.Replace(s)
+	tokens := words(s)
 nextRule:
 	for _, r := range c {
 		for _, anyOf := range r.All {

@@ -180,7 +180,14 @@ func fuse(k int, lists ...[]store.ChunkResult) []Chunk {
 	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
 	counts := map[string]int{}
 	out := make([]Chunk, 0, min(k, len(ranked)))
+nextHit:
 	for _, e := range ranked {
+		// Соседний фрагмент мог уже войти целиком как продолжение списка.
+		for _, prev := range out {
+			if prev.Source == e.chunk.Source && strings.Contains(prev.Text, e.chunk.Text) {
+				continue nextHit
+			}
+		}
 		if counts[e.chunk.Source] >= 4 {
 			continue
 		}
