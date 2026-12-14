@@ -16,6 +16,8 @@ type Request struct {
 	Result           string
 	Embedding        time.Duration
 	SQL              time.Duration
+	Lexical          time.Duration
+	SearchMode       string
 	Generation       time.Duration
 	Photo            time.Duration
 	Delivery         time.Duration
@@ -54,11 +56,11 @@ func (r *Request) Log() {
 		price = fmt.Sprintf("%.6f", r.CostRub)
 	}
 	log.Printf("consult mode=%s result=%s inbound_lag_ms=%d total_ms=%d "+
-		"photo_ms=%d embedding_ms=%d cache_hit=%t sql_ms=%d chunks=%d "+
+		"photo_ms=%d embedding_ms=%d cache_hit=%t sql_ms=%d lexical_ms=%d search=%s chunks=%d "+
 		"generation_ms=%d delivery_ms=%d parts=%d prompt_tokens=%d completion_tokens=%d "+
 		"polza_cost_rub=%s priced_calls=%d/%d",
 		r.Mode, r.Result, r.InboundLag.Milliseconds(), time.Since(r.Started).Milliseconds(),
-		r.Photo.Milliseconds(), r.Embedding.Milliseconds(), r.CacheHit, r.SQL.Milliseconds(), r.Chunks,
+		r.Photo.Milliseconds(), r.Embedding.Milliseconds(), r.CacheHit, r.SQL.Milliseconds(), r.Lexical.Milliseconds(), r.SearchMode, r.Chunks,
 		r.Generation.Milliseconds(), r.Delivery.Milliseconds(), r.Parts, r.PromptTokens, r.CompletionTokens,
 		price, r.PricedCalls, r.Calls)
 }

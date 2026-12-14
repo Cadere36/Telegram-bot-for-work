@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     chunk_text  TEXT NOT NULL,
     embedding   vector(4096)
 );
+CREATE INDEX IF NOT EXISTS document_chunks_ru_fts ON document_chunks USING gin (to_tsvector('russian', chunk_text));
+CREATE INDEX IF NOT EXISTS document_chunks_document_id_id ON document_chunks (document_id, id);
 `
 
 // InsertDocument добавляет документ (например, один файл .docx) и возвращает его id.
@@ -121,72 +123,6 @@ func (s *Store) InsertChunk(ctx context.Context, documentID int64, text string, 
 		VALUES ($1, $2, $3::vector)
 	`, documentID, text, vectorLiteral(embedding))
 	return err
-}
-
-// ChunkResult — один найденный кусок документа с указанием источника.
-type ChunkResult struct {
-	Source string
-	Text   string
-}
-
-// SearchChunks ищет topK кусков документов, ближайших по смыслу к переданному
-// вектору вопроса (косинусное расстояние — оператор <=> из pgvector).
-// Чтобы один документ (например, ГОСТ с повторяющимся юридическим бойлерплейтом
-// про "применение на добровольной основе") не занимал все top-K слотов и не
-// вытеснял другие релевантные источники, на документ берётся не больше
-// maxPerDocument кусков.
-func (s *Store) SearchChunks(ctx context.Context, queryEmbedding []float32, topK int) ([]ChunkResult, error) {
-	const maxPerDocument = 4
-
-	// Ранжируем только идентификаторы и расстояния. Тексты и продолжения
-	// списков читаем в том же снимке БД уже после ограничения выдачи.
-	rows, err := s.db.QueryContext(ctx, `
-		WITH ranked AS (
-			SELECT id, embedding <=> $1::vector AS distance,
-				ROW_NUMBER() OVER (
-					PARTITION BY document_id
-					ORDER BY embedding <=> $1::vector, id
-				) AS rn
-			FROM document_chunks
-			WHERE embedding IS NOT NULL
-		), nearest AS MATERIALIZED (
-			SELECT id, distance FROM ranked
-			WHERE rn <= $3
-			ORDER BY distance, id
-			LIMIT $2
-		)
-		SELECT d.title, c.chunk_text,
-			CASE WHEN right(rtrim(c.chunk_text, E' \t\r\n'), 1) IN (':', ';') THEN (
-				SELECT n.chunk_text FROM document_chunks n
-				WHERE n.document_id = c.document_id AND n.id > c.id
-				ORDER BY n.id LIMIT 1
-			) END
-		FROM nearest
-		JOIN document_chunks c ON c.id = nearest.id
-		JOIN documents d ON d.id = c.document_id
-		ORDER BY nearest.distance, nearest.id
-	`, vectorLiteral(queryEmbedding), topK, maxPerDocument)
-	if err != nil {
-		return nil, fmt.Errorf("поиск по векторам: %w", err)
-	}
-	defer rows.Close()
-
-	var results []ChunkResult
-	for rows.Next() {
-		var hit ChunkResult
-		var next sql.NullString
-		if err := rows.Scan(&hit.Source, &hit.Text, &next); err != nil {
-			return nil, err
-		}
-		if next.Valid {
-			hit.Text += "\n" + next.String
-		}
-		results = append(results, hit)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return results, nil
 }
 
 // vectorLiteral форматирует вектор в текстовый вид, который pgvector понимает

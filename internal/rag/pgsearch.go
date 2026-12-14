@@ -2,64 +2,167 @@ package rag
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"pb-bot/internal/metrics"
 	"pb-bot/internal/store"
 )
 
-// Embedder — то, что умеет превращать тексты в векторы (реализовано в
-// internal/polza через Embed).
 type Embedder interface {
-	Embed(ctx context.Context, texts []string) ([][]float32, error)
+	Embed(context.Context, []string) ([][]float32, error)
+}
+type searchStore interface {
+	SearchChunks(context.Context, []float32, int) ([]store.ChunkResult, error)
+	SearchText(context.Context, []store.TextQuery, int) ([]store.ChunkResult, error)
 }
 
-// PgSearcher ищет релевантные фрагменты нормативки в Postgres (pgvector).
 type PgSearcher struct {
-	store    *store.Store
-	embedder Embedder
-	cache    vectorCache
+	store        searchStore
+	embedder     Embedder
+	cache        vectorCache
+	embedTimeout time.Duration
 }
 
-// NewPgSearcher создаёт поисковик поверх БД и провайдера эмбеддингов.
+// С nil вместо embedder поиск полностью локальный.
 func NewPgSearcher(st *store.Store, embedder Embedder) *PgSearcher {
-	return &PgSearcher{store: st, embedder: embedder}
+	return &PgSearcher{store: st, embedder: embedder, embedTimeout: 3 * time.Second}
 }
 
-// queryInstruction — инструктивный префикс для запросов, как рекомендует
-// модель Qwen3-Embedding. К кускам документов он не добавляется.
 const queryInstruction = "Instruct: Given a question, retrieve relevant passages that answer the question\nQuery: "
 
-func (p *PgSearcher) Search(ctx context.Context, query string, topK int) ([]Chunk, error) {
+type batch struct {
+	hits    []store.ChunkResult
+	elapsed time.Duration
+	err     error
+}
+
+func (p *PgSearcher) text(ctx context.Context, qs []store.TextQuery, k int) <-chan batch {
+	ch := make(chan batch, 1)
+	if len(qs) == 0 {
+		ch <- batch{}
+		return ch
+	}
+	go func() {
+		start := time.Now()
+		c, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		hits, err := p.store.SearchText(c, qs, k)
+		ch <- batch{hits, time.Since(start), err}
+	}()
+	return ch
+}
+
+func (p *PgSearcher) semantic(ctx context.Context, query string, k int) ([]store.ChunkResult, error) {
+	if p.embedder == nil {
+		return nil, nil
+	}
 	m := metrics.From(ctx)
 	vector := p.cache.get(query)
 	m.CacheHit = vector != nil
 	if !m.CacheHit {
 		start := time.Now()
-		vectors, err := p.embedder.Embed(ctx, []string{queryInstruction + query})
+		c, cancel := context.WithTimeout(ctx, p.embedTimeout)
+		vectors, err := p.embedder.Embed(c, []string{queryInstruction + query})
+		if err == nil {
+			err = c.Err()
+		}
+		cancel()
 		m.Embedding = time.Since(start)
 		if err != nil {
 			return nil, fmt.Errorf("эмбеддинг вопроса: %w", err)
 		}
 		if len(vectors) != 1 || len(vectors[0]) == 0 {
-			return nil, fmt.Errorf("пустой эмбеддинг вопроса")
+			return nil, errors.New("пустой эмбеддинг вопроса")
 		}
 		vector = vectors[0]
 		p.cache.put(query, vector)
 	}
-
 	start := time.Now()
-	results, err := p.store.SearchChunks(ctx, vector, topK)
+	hits, err := p.store.SearchChunks(ctx, vector, k)
 	m.SQL = time.Since(start)
-	m.Chunks = len(results)
-	if err != nil {
+	return hits, err
+}
+
+func (p *PgSearcher) Search(ctx context.Context, query string, k int) ([]Chunk, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	chunks := make([]Chunk, len(results))
-	for i, r := range results {
-		chunks[i] = Chunk{Source: r.Source, Text: r.Text}
+	if k < 1 || strings.TrimSpace(query) == "" {
+		return nil, nil
 	}
-	return chunks, nil
+	m := metrics.From(ctx)
+	observed := observations(query)
+	local := p.text(ctx, keywords(observed), k)
+	// Только эта горутина пишет в метрики Polza. SQL-ветки возвращают
+	// собственные результаты через буферизованные каналы.
+	vec, err := p.semantic(ctx, query, k)
+	lex := <-local
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	m.Lexical = lex.elapsed
+	if err != nil {
+		vec = nil
+	}
+	if lex.err != nil {
+		lex.hits = nil
+	}
+	switch {
+	case len(vec) > 0 && len(lex.hits) > 0:
+		m.SearchMode = "hybrid"
+	case len(vec) > 0:
+		m.SearchMode = "vector"
+	case len(lex.hits) > 0:
+		m.SearchMode = "local"
+	default:
+		m.SearchMode = "empty"
+		return nil, errors.Join(err, lex.err)
+	}
+	out := fuse(k, lex.hits, vec)
+	m.Chunks = len(out)
+	return out, nil
+}
+
+// Reciprocal rank fusion. Расстояния pgvector и ts_rank_cd несопоставимы.
+// Порядок при равенстве баллов определяется порядком обхода, не временем SQL.
+func fuse(k int, lists ...[]store.ChunkResult) []Chunk {
+	type entry struct {
+		chunk Chunk
+		score float64
+	}
+	var ranked []*entry
+	byText := map[Chunk]*entry{}
+	for _, list := range lists {
+		seen := map[Chunk]bool{}
+		for i, h := range list {
+			c := Chunk{Source: strings.TrimSpace(h.Source), Text: strings.TrimSpace(h.Text)}
+			if seen[c] || c.Source == "" || c.Text == "" {
+				continue
+			}
+			seen[c] = true
+			if byText[c] == nil {
+				byText[c] = &entry{chunk: c}
+				ranked = append(ranked, byText[c])
+			}
+			byText[c].score += 1 / float64(60+i+1)
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+	counts := map[string]int{}
+	out := make([]Chunk, 0, min(k, len(ranked)))
+	for _, e := range ranked {
+		if counts[e.chunk.Source] >= 4 {
+			continue
+		}
+		out = append(out, e.chunk)
+		counts[e.chunk.Source]++
+		if len(out) == k {
+			break
+		}
+	}
+	return out
 }
