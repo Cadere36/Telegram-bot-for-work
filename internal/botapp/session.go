@@ -230,7 +230,17 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 		return
 	}
 
-	prompt := buildSystemPrompt(chunks, sessionRules)
+	var prompt string
+	var refs photoSources
+	if hasPhoto {
+		prompt, refs, err = photoPrompt(chunks, true)
+		if err != nil {
+			a.deliver(ctx, chatID, "", err)
+			return
+		}
+	} else {
+		prompt = buildSystemPrompt(chunks, sessionRules)
+	}
 
 	messages := a.buildSessionHistory(ctx, history, hasPhoto)
 	messages = append(messages, llm.Message{
@@ -243,6 +253,9 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 	start := time.Now()
 	answer, err := chat.Chat(ctx, prompt, messages)
 	m.Generation = time.Since(start)
+	if err == nil && hasPhoto {
+		answer, err = photoAnswer(answer, refs, true)
+	}
 	if !a.deliver(ctx, chatID, answer, err) {
 		return
 	}

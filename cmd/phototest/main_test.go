@@ -31,11 +31,11 @@ func (s *photoStub) AskWithPhoto(_ context.Context, prompt, question string, dat
 	if question != botapp.DefaultPhotoQuestion || !strings.Contains(prompt, "текст из базы") {
 		panic("в запросе нет фрагментов или вопроса")
 	}
-	return "ответ по фото", nil
+	return `{"items":[{"fact":"ответ по фото","condition":"применимость","rule":"требование","refs":["R1"],"action":"проверка"}],"question":""}`, nil
 }
 func (s *photoStub) Search(_ context.Context, q string, k int) ([]rag.Chunk, error) {
 	s.query = q
-	return []rag.Chunk{{Source: "документ", Text: "текст из базы"}}, nil
+	return []rag.Chunk{{Source: "ППР 1479", Text: "37. текст из базы"}}, nil
 }
 
 func TestPhotoBatch(t *testing.T) {
@@ -56,14 +56,14 @@ func TestPhotoBatch(t *testing.T) {
 	stub := &photoStub{}
 	app := botapp.New(nil, stub, stub, nil, "1")
 	entry, err := analyze(app, photos[0], buf.Bytes(), "stub")
-	if err != nil || entry.Answer != "ответ по фото" || stub.calls != 2 || stub.query != entry.SearchQuery || !strings.Contains(stub.query, "наблюдение") {
+	if err != nil || !strings.Contains(entry.Answer, "ППР РФ № 1479, п. 37") || stub.calls != 2 || stub.query != entry.SearchQuery || !strings.Contains(stub.query, "наблюдение") {
 		t.Fatalf("отчёт: %+v %v", entry, err)
 	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"01.jfif", "документ", "текст из базы", "ответ по фото"} {
+	for _, want := range []string{"01.jfif", "ППР РФ № 1479, п. 37", "текст из базы", "ответ по фото"} {
 		if !bytes.Contains(raw, []byte(want)) {
 			t.Fatalf("пропущено поле отчёта: %s", want)
 		}

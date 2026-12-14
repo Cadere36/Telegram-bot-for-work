@@ -329,7 +329,10 @@ func (a *App) AnalyzePhoto(ctx context.Context, question string, photoBytes []by
 		return review, err
 	}
 	review.Chunks = chunks
-	prompt := buildSystemPrompt(chunks, standaloneRules)
+	prompt, refs, err := photoPrompt(chunks, false)
+	if err != nil {
+		return review, err
+	}
 
 	// Шаг 3: финальный ответ — с фото, исходным вопросом и найденным контекстом.
 	start := time.Now()
@@ -338,8 +341,8 @@ func (a *App) AnalyzePhoto(ctx context.Context, question string, photoBytes []by
 	if err != nil {
 		return review, err
 	}
-	review.Answer = standaloneAnswer(answer)
-	return review, nil
+	review.Answer, err = photoAnswer(answer, refs, false)
+	return review, err
 }
 
 func (a *App) handleText(ctx context.Context, question string) (string, error) {
@@ -395,6 +398,10 @@ func (a *App) lookup(ctx context.Context, question string, topK int) ([]rag.Chun
 
 func errorMessage(err error) string {
 	switch {
+	case errors.Is(err, errPhotoFormat):
+		return "Не удалось проверить текст или ссылки в ответе по фото. Оценка не сформирована. Повторите запрос или передайте снимок специалисту по ПБ."
+	case errors.Is(err, errPhotoSources):
+		return "В найденных фрагментах не удалось точно определить документ и пункт. Нормативный вывод по фото не сформирован."
 	case errors.Is(err, errNoEvidence):
 		return "В базе не нашлось фрагментов с источником для ответа. Для нового поиска сформулируйте вопрос целиком в одном сообщении. Если известны документ и пункт, добавьте их к вопросу."
 	case errors.Is(err, errSearch):
@@ -410,7 +417,10 @@ func (a *App) describePhoto(ctx context.Context, photo []byte, mediaType string)
 	start := time.Now()
 	description, err := a.claude.AskWithPhoto(ctx, descriptionSystemPrompt, "Опиши, что видно на фото.", photo, mediaType)
 	metrics.From(ctx).Photo += time.Since(start)
-	return description, err
+	if err == nil && (strings.TrimSpace(description) == "" || strings.ContainsRune(description, '�')) {
+		return "", errPhotoFormat
+	}
+	return strings.TrimSpace(description), err
 }
 
 func buildSystemPrompt(chunks []rag.Chunk, rules string) string {
