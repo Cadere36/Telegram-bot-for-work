@@ -9,11 +9,11 @@ import (
 	"pb-bot/internal/botapp"
 	"pb-bot/internal/claude"
 	"pb-bot/internal/config"
-	"pb-bot/internal/store"
 	"pb-bot/internal/gigachat"
 	"pb-bot/internal/llm"
 	"pb-bot/internal/polza"
 	"pb-bot/internal/rag"
+	"pb-bot/internal/store"
 )
 
 func main() {
@@ -30,21 +30,21 @@ func main() {
 
 	var aiClient llm.Client
 
-switch cfg.LLMProvider {
-case "gigachat":
-	gc, err := gigachat.New(cfg.GigaChatAuthKey, cfg.GigaChatScope, cfg.GigaChatModel, gigachat.Options{
-		InsecureSkipVerify: cfg.GigaChatInsecureSkipVerify,
-	})
-	if err != nil {
-		log.Fatalf("не удалось создать gigachat клиента: %v", err)
+	switch cfg.LLMProvider {
+	case "gigachat":
+		gc, err := gigachat.New(cfg.GigaChatAuthKey, cfg.GigaChatScope, cfg.GigaChatModel, gigachat.Options{
+			InsecureSkipVerify: cfg.GigaChatInsecureSkipVerify,
+		})
+		if err != nil {
+			log.Fatalf("не удалось создать gigachat клиента: %v", err)
+		}
+
+		aiClient = gc
+	case "polza":
+		aiClient = polza.New(cfg.PolzaAPIKey, cfg.PolzaModel)
+	default:
+		aiClient = claude.New(cfg.ClaudeAPIKey, cfg.ClaudeModel)
 	}
-	
-	aiClient = gc
-case "polza":
-	aiClient = polza.New(cfg.PolzaAPIKey, cfg.PolzaModel)
-default:
-	aiClient = claude.New(cfg.ClaudeAPIKey, cfg.ClaudeModel)
-}
 
 	var st *store.Store
 	if cfg.DatabaseURL != "" {
@@ -64,10 +64,16 @@ default:
 
 	// searcher = nil -> используется rag.NoopSearcher (шаг 1: без базы нормативки).
 	var searcher rag.Searcher
-if cfg.LLMProvider == "polza" && st != nil {
-	embedder := polza.New(cfg.PolzaAPIKey, "")
-	searcher = rag.NewPgSearcher(st, embedder)
-}
-app := botapp.New(bot, aiClient, searcher, st, cfg.AllowedUserIDs)
+	if st != nil {
+		var embedder rag.Embedder
+		if cfg.LLMProvider == "polza" {
+			embedder = polza.New(cfg.PolzaAPIKey, "")
+		}
+		searcher, err = rag.OpenSearcher(st, embedder)
+		if err != nil {
+			log.Fatalf("ошибка справочника поиска: %v", err)
+		}
+	}
+	app := botapp.New(bot, aiClient, searcher, st, cfg.AllowedUserIDs)
 	app.Run()
 }

@@ -35,6 +35,10 @@ type photo struct {
 }
 
 type result struct {
+	SearchMode     string `json:"search_mode"`
+	LexicalMS      int64  `json:"lexical_ms"`
+	SemanticFailed bool   `json:"semantic_failed"`
+	Categories     int    `json:"categories"`
 	photo
 	botapp.PhotoReview
 	Model         string   `json:"model"`
@@ -131,7 +135,11 @@ func runBatch(photos []photo, out string) error {
 	}
 	defer st.Close()
 	client := polza.New(cfg.PolzaAPIKey, cfg.PolzaModel)
-	app := botapp.New(nil, client, rag.NewPgSearcher(st, client), st, cfg.AllowedUserIDs)
+	searcher, err := rag.OpenSearcher(st, client)
+	if err != nil {
+		return fmt.Errorf("справочник поиска: %w", err)
+	}
+	app := botapp.New(nil, client, searcher, st, cfg.AllowedUserIDs)
 	// Не перезаписываем уже оплаченные результаты при случайном повторе команды.
 	file, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -167,7 +175,7 @@ func analyze(app *botapp.App, p photo, data []byte, model string) (result, error
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	review, err := app.AnalyzePhoto(ctx, botapp.DefaultPhotoQuestion, data, p.MediaType)
-	entry := result{photo: p, PhotoReview: review, Model: model, DurationMS: time.Since(m.Started).Milliseconds(),
+	entry := result{SearchMode: m.SearchMode, LexicalMS: m.Lexical.Milliseconds(), SemanticFailed: m.SemanticFailed, Categories: m.Categories, photo: p, PhotoReview: review, Model: model, DurationMS: time.Since(m.Started).Milliseconds(),
 		DescriptionMS: m.Photo.Milliseconds(), EmbeddingMS: m.Embedding.Milliseconds(), SQLMS: m.SQL.Milliseconds(),
 		GenerationMS: m.Generation.Milliseconds(), Calls: m.Calls}
 	if m.PricedCalls == m.Calls {

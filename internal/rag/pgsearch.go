@@ -25,12 +25,10 @@ type PgSearcher struct {
 	embedder     Embedder
 	cache        vectorCache
 	embedTimeout time.Duration
+	rules        catalog
 }
 
-// С nil вместо embedder поиск полностью локальный.
-func NewPgSearcher(st *store.Store, embedder Embedder) *PgSearcher {
-	return &PgSearcher{store: st, embedder: embedder, embedTimeout: 3 * time.Second}
-}
+const defaultEmbedTimeout = 3 * time.Second
 
 const queryInstruction = "Instruct: Given a question, retrieve relevant passages that answer the question\nQuery: "
 
@@ -96,33 +94,43 @@ func (p *PgSearcher) Search(ctx context.Context, query string, k int) ([]Chunk, 
 	}
 	m := metrics.From(ctx)
 	observed := observations(query)
+	qs, ids := p.rules.find(observed)
+	m.Categories = len(ids)
+	guided := p.text(ctx, qs, k)
 	local := p.text(ctx, keywords(observed), k)
 	// Только эта горутина пишет в метрики Polza. SQL-ветки возвращают
 	// собственные результаты через буферизованные каналы.
 	vec, err := p.semantic(ctx, query, k)
-	lex := <-local
+	lex, guide := <-local, <-guided
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	m.Lexical = lex.elapsed
+	m.Lexical = max(lex.elapsed, guide.elapsed)
+	if guide.err != nil {
+		guide.hits = nil
+	}
+	if err != nil && p.embedder != nil {
+		m.SemanticFailed = true
+	}
 	if err != nil {
 		vec = nil
 	}
 	if lex.err != nil {
 		lex.hits = nil
 	}
+	hasLocal := len(lex.hits)+len(guide.hits) > 0
 	switch {
-	case len(vec) > 0 && len(lex.hits) > 0:
+	case len(vec) > 0 && hasLocal:
 		m.SearchMode = "hybrid"
 	case len(vec) > 0:
 		m.SearchMode = "vector"
-	case len(lex.hits) > 0:
+	case hasLocal:
 		m.SearchMode = "local"
 	default:
 		m.SearchMode = "empty"
-		return nil, errors.Join(err, lex.err)
+		return nil, errors.Join(err, lex.err, guide.err)
 	}
-	out := fuse(k, lex.hits, vec)
+	out := fuse(k, guide.hits, lex.hits, vec)
 	m.Chunks = len(out)
 	return out, nil
 }

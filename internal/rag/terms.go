@@ -16,10 +16,16 @@ func observations(query string) string {
 		if strings.HasPrefix(line, "проверь фото на соответствие требованиям пожарной безопасности") {
 			continue
 		}
-		if i < len(lines)-1 && (strings.Contains(line, "на фото не видно") || strings.Contains(line, "в кадре не видно") || strings.Contains(line, "в кадре нет")) {
+		if i == len(lines)-1 {
+			keep = append(keep, line)
 			continue
 		}
-		keep = append(keep, line)
+		for _, part := range strings.Split(line, ";") {
+			if strings.Contains(part, "на фото не видно") || strings.Contains(part, "в кадре не видно") || strings.Contains(part, "в кадре нет") || strings.Contains(part, "на фото нет") {
+				continue
+			}
+			keep = append(keep, part)
+		}
 	}
 	return strings.TrimSpace(strings.Join(keep, "\n"))
 }

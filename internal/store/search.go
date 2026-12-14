@@ -17,7 +17,10 @@ type ChunkResult struct {
 
 // TextQuery содержит слова, а не выражение на языке tsquery.
 // SourcePrefix ограничивает поиск семейством документов, если задан.
-type TextQuery struct{ Phrase, SourcePrefix string }
+type TextQuery struct {
+	Phrase, SourcePrefix string
+	Point                int
+}
 
 // SearchText делает один запрос даже для нескольких подсказок справочника.
 // Первые места каждой подсказки идут раньше вторых. Значения из справочника
@@ -27,24 +30,27 @@ func (s *Store) SearchText(ctx context.Context, queries []TextQuery, limit int) 
 		return nil, nil
 	}
 	words, sources := make([]string, len(queries)), make([]string, len(queries))
+	points := make([]int64, len(queries))
 	for i, q := range queries {
+		points[i] = int64(q.Point)
 		words[i], sources[i] = q.Phrase, q.SourcePrefix
 	}
 	return s.chunks(ctx, `
  WITH candidates AS (
   SELECT q.pos, hit.id, row_number() OVER (PARTITION BY q.pos ORDER BY hit.score DESC, hit.id) AS rn
-  FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS q(phrase, prefix, pos)
+  FROM unnest($1::text[], $2::text[], $4::bigint[]) WITH ORDINALITY AS q(phrase, prefix, point, pos)
   CROSS JOIN LATERAL (
    SELECT c.id, ts_rank_cd(to_tsvector('russian', c.chunk_text),plainto_tsquery('russian',q.phrase)) AS score
    FROM document_chunks c JOIN documents d ON d.id=c.document_id
    WHERE to_tsvector('russian', c.chunk_text) @@ plainto_tsquery('russian',q.phrase)
     AND (q.prefix='' OR starts_with(lower(d.title),lower(q.prefix)))
+    AND (q.point=0 OR c.chunk_text ~ ('(^|: |'||chr(10)||')'||q.point||'[.] '))
    ORDER BY score DESC, c.id LIMIT $3
   ) hit
  ), nearest AS MATERIALIZED (
   SELECT id, min((rn-1)*cardinality($1::text[]) + pos) AS priority FROM candidates
   GROUP BY id ORDER BY priority, id LIMIT $3
- )`+loadHits, pq.Array(words), pq.Array(sources), limit)
+ )`+loadHits, pq.Array(words), pq.Array(sources), limit, pq.Array(points))
 }
 
 func (s *Store) SearchChunks(ctx context.Context, vector []float32, limit int) ([]ChunkResult, error) {
