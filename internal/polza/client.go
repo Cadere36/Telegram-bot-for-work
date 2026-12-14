@@ -16,9 +16,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"pb-bot/internal/llm"
+	"pb-bot/internal/metrics"
 )
 
 const apiURL = "https://polza.ai/api/v1/chat/completions"
@@ -62,8 +64,10 @@ type requestBody struct {
 }
 
 type responseBody struct {
+	Usage   usage `json:"usage"`
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -117,6 +121,7 @@ func (c *Client) send(ctx context.Context, messages []message) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 
+	metrics.From(ctx).Calls++
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("http request: %w", err)
@@ -130,24 +135,28 @@ func (c *Client) send(ctx context.Context, messages []message) (string, error) {
 
 	var parsed responseBody
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("unmarshal response (status %d): %w, body: %s", resp.StatusCode, err, string(body))
+		return "", fmt.Errorf("unmarshal response (status %d): %w", resp.StatusCode, err)
 	}
 
+	parsed.Usage.record(ctx)
 	if parsed.Error != nil {
-		return "", fmt.Errorf("polza.ai error: %s", parsed.Error.Message)
+		return "", fmt.Errorf("ошибка генерации polza.ai (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("polza.ai вернул статус %d: %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("polza.ai вернул статус %d", resp.StatusCode)
 	}
-	if len(parsed.Choices) == 0 {
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
 		return "", fmt.Errorf("пустой ответ от polza.ai")
+	}
+	switch parsed.Choices[0].FinishReason {
+	case "length", "max_tokens", "content_filter", "error":
+		return "", fmt.Errorf("генерация polza.ai прервана: %s", parsed.Choices[0].FinishReason)
 	}
 
 	return parsed.Choices[0].Message.Content, nil
 }
 
 var _ llm.ChatClient = (*Client)(nil)
-
 
 func (c *Client) Chat(ctx context.Context, systemPrompt string, history []llm.Message) (string, error) {
 	messages := []message{{Role: "system", Content: systemPrompt}}

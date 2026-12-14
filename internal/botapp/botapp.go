@@ -4,20 +4,24 @@ package botapp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
-	"os"
+	"unicode"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"pb-bot/internal/critic"
 	"pb-bot/internal/llm"
+	"pb-bot/internal/metrics"
 	"pb-bot/internal/rag"
 	"pb-bot/internal/store"
-	"pb-bot/internal/critic"
 )
 
 // systemPrompt задаёт роль модели и обязательную оговорку про ответственность.
@@ -61,9 +65,10 @@ const systemPromptTemplate = `Ты — ассистент по пожарной 
    "установить дверцу шкафа с маркировкой ПК", "убрать посторонние предметы от
    пожарного крана", "заменить рукав, если истёк срок переукладки"). Рекомендации
    должны быть практическими и краткими, без общих фраз вроде "устранить нарушение".
-5. Если приведённые фрагменты не отвечают на вопрос напрямую — честно скажи,
-   что в найденной части базы точного ответа нет, и не подменяй это общими
-   знаниями без явной оговорки, что это не из базы организации.
+5. Подтверждай каждый нормативный вывод только приведёнными фрагментами.
+   Если основания нет, скажи, какой информации не хватает. Не додумывай
+   требования, номера и редакции. Если применимость нормы зависит от
+   характеристики объекта, задай один конкретный уточняющий вопрос.
 6. Обязательно заверши ответ фразой: "Это предварительная оценка, не акт
    проверки. Финальное заключение — за ответственным по ПБ."
 7. ПИШИ ОБЫЧНЫМ ТЕКСТОМ БЕЗ MARKDOWN-РАЗМЕТКИ: никаких **, ##, таблиц через |,
@@ -116,7 +121,6 @@ type App struct {
 	httpClient     *http.Client
 	allowedUserIDs map[int64]bool // nil = доступ не ограничен (для обратной совместимости)
 }
-
 
 // New создаёт приложение бота. allowedUserIDsRaw — список Telegram user_id
 // через запятую (из ALLOWED_TELEGRAM_USER_IDS), кому разрешено пользоваться
@@ -206,23 +210,31 @@ func (a *App) handleMessage(msg *tgbotapi.Message) {
 		a.reply(msg.Chat.ID, "У вас нет доступа к этому боту. Обратитесь к ответственному по пожарной безопасности, чтобы вас добавили в список разрешённых пользователей.")
 		return
 	}
-	   if a.handleProtocol(msg) {
-       return
-   }
-
-		if a.handleSession(msg) {
+	if a.handleProtocol(msg) {
+		return
+	}
+	parent, m := metrics.Start(context.Background(), msg.Date)
+	if len(msg.Photo) == 0 && isGreeting(msg.Text) {
+		m.Mode = "greeting"
+		a.deliver(parent, msg.Chat.ID, "Я на связи. Задайте вопрос по пожарной безопасности или пришлите фото. Команды доступны по /help.", nil)
+		return
+	}
+	if a.handleSession(parent, msg) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
-	
 
 	question := strings.TrimSpace(msg.Caption)
 	if question == "" {
 		question = strings.TrimSpace(msg.Text)
 	}
 	if question == "" {
+		if len(msg.Photo) == 0 {
+			a.reply(msg.Chat.ID, "Пришлите текстовый вопрос или фотографию.")
+			return
+		}
 		question = "Проверь фото на соответствие требованиям пожарной безопасности и укажи возможные нарушения."
 	}
 
@@ -233,21 +245,20 @@ func (a *App) handleMessage(msg *tgbotapi.Message) {
 	hasPhoto := len(msg.Photo) > 0
 
 	if hasPhoto {
+		m.Mode = "photo"
 		answer, err = a.handlePhoto(ctx, msg, question)
 	} else {
 		answer, err = a.handleText(ctx, question)
 	}
 
-	if err != nil {
-		log.Printf("ошибка обработки сообщения от %d: %v", msg.From.ID, err)
-		a.reply(msg.Chat.ID, "Не получилось обработать запрос: "+err.Error())
+	if !a.deliver(ctx, msg.Chat.ID, answer, err) {
 		return
 	}
 
-	a.reply(msg.Chat.ID, answer)
-
 	if a.store != nil {
-		logErr := a.store.LogInteraction(ctx, store.LogEntry{
+		logCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		logErr := a.store.LogInteraction(logCtx, store.LogEntry{
 			TelegramUserID: msg.From.ID,
 			Username:       msg.From.UserName,
 			Question:       question,
@@ -264,12 +275,7 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	// Берём фото наибольшего размера (последний элемент среза).
 	photoSize := msg.Photo[len(msg.Photo)-1]
 
-	fileURL, err := a.bot.GetFileDirectURL(photoSize.FileID)
-	if err != nil {
-		return "", err
-	}
-
-	photoBytes, mediaType, err := downloadFile(ctx, a.httpClient, fileURL)
+	photoBytes, mediaType, err := a.fetchTelegramPhoto(ctx, photoSize.FileID)
 	if err != nil {
 		return "", err
 	}
@@ -278,12 +284,10 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 	// Дефолтный текст вопроса ("проверь фото на соответствие...") слишком общий
 	// и сам по себе не находит нужные нормы при векторном поиске — нужно
 	// сначала получить конкретные термины (пожарный кран, шкаф и т.п.).
-	description, descErr := a.claude.AskWithPhoto(ctx, descriptionSystemPrompt, "Опиши, что видно на фото.", photoBytes, mediaType)
+	description, descErr := a.describePhoto(ctx, photoBytes, mediaType)
 	if descErr != nil {
-		log.Printf("не удалось получить описание фото для RAG-поиска (продолжаем по обычному вопросу): %v", descErr)
-		description = ""
+		return "", descErr
 	}
-	log.Printf("DEBUG: описание фото для поиска: %q", description)
 
 	// Шаг 2: ищем нормативку по описанию + исходному вопросу (если коллега
 	// что-то написал в подписи — это тоже важно для поиска).
@@ -292,34 +296,33 @@ func (a *App) handlePhoto(ctx context.Context, msg *tgbotapi.Message, question s
 		searchQuery = description + "\n" + question
 	}
 
-	chunks, err := a.searcher.Search(ctx, searchQuery, 12)
-	log.Printf("DEBUG: найдено кусков RAG: %d (запрос: %q)", len(chunks), searchQuery)
-	for _, c := range chunks {
-		log.Printf("DEBUG: источник=%q, текст=%.700s...", c.Source, c.Text)
-	}
+	chunks, err := a.lookup(ctx, searchQuery, 12)
 	if err != nil {
-		log.Printf("ошибка поиска по базе нормативки (продолжаем без неё): %v", err)
+		return "", err
 	}
 	systemPrompt := buildSystemPrompt(chunks)
 
 	// Шаг 3: финальный ответ — с фото, исходным вопросом и найденным контекстом.
-		answer, err := a.claude.AskWithPhoto(ctx, systemPrompt, question, photoBytes, mediaType)
+	start := time.Now()
+	answer, err := a.claude.AskWithPhoto(ctx, systemPrompt, question, photoBytes, mediaType)
+	metrics.From(ctx).Generation = time.Since(start)
 	if err != nil {
 		return "", err
 	}
 	dumpCase(searchQuery, chunks, answer)
 	return answer, nil
-
 }
 
 func (a *App) handleText(ctx context.Context, question string) (string, error) {
-	chunks, err := a.searcher.Search(ctx, question, 12)
+	chunks, err := a.lookup(ctx, question, 12)
 	if err != nil {
-		log.Printf("ошибка поиска по базе нормативки (продолжаем без неё): %v", err)
+		return "", err
 	}
 	systemPrompt := buildSystemPrompt(chunks)
 
+	start := time.Now()
 	answer, err := a.claude.AskText(ctx, systemPrompt, question)
+	metrics.From(ctx).Generation = time.Since(start)
 	if err != nil {
 		return "", err
 	}
@@ -327,53 +330,65 @@ func (a *App) handleText(ctx context.Context, question string) (string, error) {
 	return answer, nil
 }
 
+func isGreeting(text string) bool {
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(",.!?", r)
+	})
+	switch strings.Join(words, " ") {
+	case "привет", "здравствуйте", "добрый день", "доброе утро", "добрый вечер", "работаешь", "ты работаешь", "привет работаешь", "привет ты работаешь", "ты тут", "ты на связи":
+		return true
+	}
+	return false
+}
+
+var (
+	errSearch     = errors.New("поиск недоступен")
+	errNoEvidence = errors.New("нет фрагментов с источником")
+)
+
+func (a *App) lookup(ctx context.Context, question string, topK int) ([]rag.Chunk, error) {
+	chunks, err := a.searcher.Search(ctx, question, topK)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errSearch, err)
+	}
+	valid := make([]rag.Chunk, 0, len(chunks))
+	for _, ch := range chunks {
+		if strings.TrimSpace(ch.Source) != "" && strings.TrimSpace(ch.Text) != "" {
+			valid = append(valid, ch)
+		}
+	}
+	if len(valid) == 0 {
+		return nil, errNoEvidence
+	}
+	return valid, nil
+}
+
+func errorMessage(err error) string {
+	switch {
+	case errors.Is(err, errNoEvidence):
+		return "В базе не нашлось фрагментов с источником для ответа. Уточните вопрос или укажите документ и пункт."
+	case errors.Is(err, errSearch):
+		return "Сейчас не удалось проверить нормативную базу. Повторите запрос позже."
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Не успел подготовить полный ответ. Попробуйте задать вопрос ещё раз."
+	default:
+		return "Сейчас не удалось подготовить полный ответ. Повторите запрос позже."
+	}
+}
+
+func (a *App) describePhoto(ctx context.Context, photo []byte, mediaType string) (string, error) {
+	start := time.Now()
+	description, err := a.claude.AskWithPhoto(ctx, descriptionSystemPrompt, "Опиши, что видно на фото.", photo, mediaType)
+	metrics.From(ctx).Photo += time.Since(start)
+	return description, err
+}
+
 func buildSystemPrompt(chunks []rag.Chunk) string {
-	context := rag.BuildContext(chunks)
-	if context == "" {
-		context = "(по этому вопросу в базе нормативки не нашлось релевантных фрагментов — отвечай на основе общих знаний о требованиях ПБ и явно скажи, что это не проверка по конкретным документам организации)"
-	}
-	return sprintfSystemPrompt(context)
-}
-
-func sprintfSystemPrompt(context string) string {
-	return replaceOnce(systemPromptTemplate, "%s", context)
-}
-
-// replaceOnce — маленький хелпер вместо fmt.Sprintf, чтобы не путаться со
-// знаками процента, которые могут встретиться в тексте норм.
-func replaceOnce(template, placeholder, value string) string {
-	idx := strings.Index(template, placeholder)
-	if idx == -1 {
-		return template
-	}
-	return template[:idx] + value + template[idx+len(placeholder):]
+	return strings.Replace(systemPromptTemplate, "%s", rag.BuildContext(chunks), 1)
 }
 
 func (a *App) sendTyping(chatID int64) {
-	action := tgbotapi.NewChatAction(chatID, tgbotapi.ChatTyping)
-	_, _ = a.bot.Send(action)
-}
-
-func (a *App) reply(chatID int64, text string) {
-	// Telegram ограничивает сообщение 4096 символами — режем на части.
-	// Резать нужно по рунам, а не по байтам: кириллица занимает 2 байта на
-	// символ в UTF-8, и обрезка по байтовому индексу может разорвать символ
-	// пополам — тогда Telegram отклоняет сообщение как невалидный UTF-8.
-	const maxLen = 4000
-	runes := []rune(text)
-	for len(runes) > 0 {
-		end := maxLen
-		if end > len(runes) {
-			end = len(runes)
-		}
-		chunk := string(runes[:end])
-		msg := tgbotapi.NewMessage(chatID, chunk)
-		if _, err := a.bot.Send(msg); err != nil {
-			log.Printf("не удалось отправить сообщение: %v", err)
-			return
-		}
-		runes = runes[end:]
-	}
+	_, _ = a.bot.Request(tgbotapi.NewChatAction(chatID, tgbotapi.ChatTyping))
 }
 
 func downloadFile(ctx context.Context, client *http.Client, url string) ([]byte, string, error) {
@@ -386,6 +401,9 @@ func downloadFile(ctx context.Context, client *http.Client, url string) ([]byte,
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("загрузка фото: HTTP %d", resp.StatusCode)
+	}
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {

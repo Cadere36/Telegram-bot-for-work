@@ -60,7 +60,7 @@ isStart := (msg.IsCommand() && msg.Command() == "protocol") ||
 	if isStart {
 		cfg, err := loadProtocolConfig()
 		if err != nil {
-			a.reply(chatID, "Оформление протоколов не настроено: "+err.Error())
+			a.reply(chatID, "Оформление протоколов пока недоступно.")
 			return true
 		}
 		w := protocol.NewWizard(cfg, a.claude, nil)
@@ -98,7 +98,7 @@ isStart := (msg.IsCommand() && msg.Command() == "protocol") ||
 		doc := tgbotapi.NewDocument(chatID, tgbotapi.FileBytes{Name: res.Filename, Bytes: res.Docx})
 		if _, err := a.bot.Send(doc); err != nil {
 			log.Printf("протокол: не удалось отправить файл: %v", err)
-			a.reply(chatID, "Файл собрался, но отправить его не получилось: "+err.Error())
+			a.reply(chatID, "Протокол готов, но отправить файл не удалось.")
 			return true
 		}
 		if len(res.Warnings) > 0 {

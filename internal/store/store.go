@@ -37,7 +37,6 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-
 func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return err
@@ -139,75 +138,55 @@ type ChunkResult struct {
 func (s *Store) SearchChunks(ctx context.Context, queryEmbedding []float32, topK int) ([]ChunkResult, error) {
 	const maxPerDocument = 4
 
+	// Ранжируем только идентификаторы и расстояния. Тексты и продолжения
+	// списков читаем в том же снимке БД уже после ограничения выдачи.
 	rows, err := s.db.QueryContext(ctx, `
 		WITH ranked AS (
-			SELECT
-				c.id,
-				c.document_id,
-				d.title,
-				c.chunk_text,
-				c.embedding <=> $1::vector AS distance,
+			SELECT id, embedding <=> $1::vector AS distance,
 				ROW_NUMBER() OVER (
-					PARTITION BY c.document_id
-					ORDER BY c.embedding <=> $1::vector
+					PARTITION BY document_id
+					ORDER BY embedding <=> $1::vector, id
 				) AS rn
-			FROM document_chunks c
-			JOIN documents d ON d.id = c.document_id
+			FROM document_chunks
+			WHERE embedding IS NOT NULL
+		), nearest AS MATERIALIZED (
+			SELECT id, distance FROM ranked
+			WHERE rn <= $3
+			ORDER BY distance, id
+			LIMIT $2
 		)
-		SELECT id, document_id, title, chunk_text
-		FROM ranked
-		WHERE rn <= $3
-		ORDER BY distance
-		LIMIT $2
+		SELECT d.title, c.chunk_text,
+			CASE WHEN right(rtrim(c.chunk_text, E' \t\r\n'), 1) IN (':', ';') THEN (
+				SELECT n.chunk_text FROM document_chunks n
+				WHERE n.document_id = c.document_id AND n.id > c.id
+				ORDER BY n.id LIMIT 1
+			) END
+		FROM nearest
+		JOIN document_chunks c ON c.id = nearest.id
+		JOIN documents d ON d.id = c.document_id
+		ORDER BY nearest.distance, nearest.id
 	`, vectorLiteral(queryEmbedding), topK, maxPerDocument)
 	if err != nil {
 		return nil, fmt.Errorf("поиск по векторам: %w", err)
 	}
 	defer rows.Close()
 
-	type hit struct {
-		id, docID int64
-		r         ChunkResult
-	}
-	var hits []hit
+	var results []ChunkResult
 	for rows.Next() {
-		var h hit
-		if err := rows.Scan(&h.id, &h.docID, &h.r.Source, &h.r.Text); err != nil {
+		var hit ChunkResult
+		var next sql.NullString
+		if err := rows.Scan(&hit.Source, &hit.Text, &next); err != nil {
 			return nil, err
 		}
-		hits = append(hits, h)
+		if next.Valid {
+			hit.Text += "\n" + next.String
+		}
+		results = append(results, hit)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
-
-	// Если фрагмент оборван на списке («...подразделяются на:», «1) вводный;»),
-	// подтягиваем следующий кусок того же документа (чанки вставляются по
-	// порядку, поэтому следующий — это ближайший больший id).
-	results := make([]ChunkResult, 0, len(hits))
-	for _, h := range hits {
-		if endsWithListMarker(h.r.Text) {
-			var next string
-			err := s.db.QueryRowContext(ctx, `
-				SELECT chunk_text FROM document_chunks
-				WHERE document_id = $1 AND id > $2
-				ORDER BY id LIMIT 1
-			`, h.docID, h.id).Scan(&next)
-			if err == nil {
-				h.r.Text += "\n" + next
-			}
-		}
-		results = append(results, h.r)
-	}
 	return results, nil
-}
-
-// endsWithListMarker сообщает, что текст обрывается на двоеточии или точке с
-// запятой — то есть список продолжается в следующем куске.
-func endsWithListMarker(text string) bool {
-	t := strings.TrimRight(text, " \t\r\n")
-	return strings.HasSuffix(t, ":") || strings.HasSuffix(t, ";")
 }
 
 // vectorLiteral форматирует вектор в текстовый вид, который pgvector понимает

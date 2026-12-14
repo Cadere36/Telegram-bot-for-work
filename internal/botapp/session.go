@@ -11,8 +11,8 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"pb-bot/internal/llm"
+	"pb-bot/internal/metrics"
 	"pb-bot/internal/store"
-
 )
 
 const (
@@ -56,7 +56,7 @@ func lockChat(chatID int64) func() {
 // handleSession обрабатывает команды и сообщения внутри сессии.
 // Возвращает true, если сообщение полностью обработано здесь; false -
 // значит, дальше его обработает обычный (без сессии) путь в handleMessage.
-func (a *App) handleSession(msg *tgbotapi.Message) bool {
+func (a *App) handleSession(parent context.Context, msg *tgbotapi.Message) bool {
 	chatID := msg.Chat.ID
 
 	cmd := ""
@@ -80,7 +80,7 @@ func (a *App) handleSession(msg *tgbotapi.Message) bool {
 	unlock := lockChat(chatID)
 	defer unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 
 	switch cmd {
@@ -94,8 +94,9 @@ func (a *App) handleSession(msg *tgbotapi.Message) bool {
 
 	sessionID, found, expired, err := a.store.ActiveSession(ctx, chatID, sessionIdleTimeout)
 	if err != nil {
-		log.Printf("ошибка проверки сессии чата %d (отвечаю без сессии): %v", chatID, err)
-		return false
+		log.Printf("ошибка проверки сессии: %v", err)
+		a.reply(chatID, "Не удалось проверить контекст диалога. Повторите запрос позже.")
+		return true
 	}
 	if expired {
 		a.reply(chatID, "Прошлая сессия закрылась: прошло больше 30 минут без сообщений. Это сообщение обработаю как отдельный вопрос. Чтобы продолжить с контекстом, начните новую сессию: /startsession")
@@ -160,6 +161,8 @@ func (a *App) cmdEndSession(ctx context.Context, msg *tgbotapi.Message) {
 
 func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, sessionID int64) {
 	chatID := msg.Chat.ID
+	m := metrics.From(ctx)
+	m.Mode = "session"
 
 	chat, ok := a.claude.(llm.ChatClient)
 	if !ok {
@@ -184,8 +187,7 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 
 	history, err := a.store.SessionMessages(ctx, sessionID, sessionHistoryLimit)
 	if err != nil {
-		log.Printf("не удалось прочитать историю сессии %d: %v", sessionID, err)
-		a.reply(chatID, "Не получилось прочитать историю сессии, попробуйте ещё раз.")
+		a.deliver(ctx, chatID, "", err)
 		return
 	}
 
@@ -193,17 +195,17 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 	var photoBytes []byte
 	var mediaType, photoFileID, description string
 	if hasPhoto {
+		m.Mode = "session_photo"
 		photoFileID = msg.Photo[len(msg.Photo)-1].FileID
 		photoBytes, mediaType, err = a.fetchTelegramPhoto(ctx, photoFileID)
 		if err != nil {
-			log.Printf("не удалось скачать фото: %v", err)
-			a.reply(chatID, "Не получилось скачать фото, попробуйте ещё раз.")
+			a.deliver(ctx, chatID, "", err)
 			return
 		}
-		description, err = a.claude.AskWithPhoto(ctx, descriptionSystemPrompt, "Опиши, что видно на фото.", photoBytes, mediaType)
+		description, err = a.describePhoto(ctx, photoBytes, mediaType)
 		if err != nil {
-			log.Printf("не удалось получить описание фото (продолжаем без него): %v", err)
-			description = ""
+			a.deliver(ctx, chatID, "", err)
+			return
 		}
 	}
 
@@ -223,11 +225,11 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 		searchQuery = desc + "\n" + searchQuery
 	}
 
-	chunks, err := a.searcher.Search(ctx, searchQuery, sessionSearchTopK)
+	chunks, err := a.lookup(ctx, searchQuery, sessionSearchTopK)
 	if err != nil {
-		log.Printf("ошибка поиска по базе нормативки (продолжаем без неё): %v", err)
+		a.deliver(ctx, chatID, "", err)
+		return
 	}
-	log.Printf("DEBUG сессия %d: найдено кусков %d, запрос для поиска: %q", sessionID, len(chunks), searchQuery)
 
 	systemPrompt := buildSystemPrompt(chunks) + sessionPromptAddon
 
@@ -239,25 +241,22 @@ func (a *App) handleSessionMessage(ctx context.Context, msg *tgbotapi.Message, s
 		MediaType: mediaType,
 	})
 
+	start := time.Now()
 	answer, err := chat.Chat(ctx, systemPrompt, messages)
-	if err != nil {
-		log.Printf("ошибка ответа в сессии %d: %v", sessionID, err)
-		a.reply(chatID, "Не получилось обработать запрос: "+err.Error())
+	m.Generation = time.Since(start)
+	if !a.deliver(ctx, chatID, answer, err) {
 		return
 	}
-	dumpCase(searchQuery, chunks, answer	)
-
-	a.reply(chatID, answer)
+	dumpCase(searchQuery, chunks, answer)
 
 	// Пару "вопрос - ответ" сохраняем только после успешного ответа,
 	// чтобы роли в истории всегда чередовались.
-	if err := a.store.AddSessionMessage(ctx, sessionID, "user", question, photoFileID, description); err != nil {
-		log.Printf("не удалось сохранить вопрос в сессии: %v", err)
+	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.store.AddSessionTurn(saveCtx, sessionID, question, photoFileID, description, answer); err != nil {
+		log.Printf("не удалось сохранить диалог в сессии: %v", err)
 	}
-	if err := a.store.AddSessionMessage(ctx, sessionID, "assistant", answer, "", ""); err != nil {
-		log.Printf("не удалось сохранить ответ в сессии: %v", err)
-	}
-	if err := a.store.LogInteraction(ctx, store.LogEntry{
+	if err := a.store.LogInteraction(saveCtx, store.LogEntry{
 		TelegramUserID: msg.From.ID,
 		Username:       msg.From.UserName,
 		Question:       question,
@@ -309,6 +308,8 @@ func (a *App) buildSessionHistory(ctx context.Context, history []store.SessionMe
 }
 
 func (a *App) fetchTelegramPhoto(ctx context.Context, fileID string) ([]byte, string, error) {
+	start := time.Now()
+	defer func() { metrics.From(ctx).Photo += time.Since(start) }()
 	url, err := a.bot.GetFileDirectURL(fileID)
 	if err != nil {
 		return nil, "", err

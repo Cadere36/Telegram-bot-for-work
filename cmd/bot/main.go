@@ -6,8 +6,6 @@ import (
 	"context"
 	"log"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-
 	"pb-bot/internal/botapp"
 	"pb-bot/internal/claude"
 	"pb-bot/internal/config"
@@ -24,7 +22,7 @@ func main() {
 		log.Fatalf("ошибка конфигурации: %v", err)
 	}
 
-	bot, err := tgbotapi.NewBotAPI(cfg.TelegramToken)
+	bot, err := newTelegramBot(cfg.TelegramToken)
 	if err != nil {
 		log.Fatalf("не удалось подключиться к Telegram: %v", err)
 	}

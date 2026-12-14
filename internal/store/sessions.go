@@ -93,17 +93,21 @@ func (s *Store) CloseSession(ctx context.Context, id int64) error {
 	return err
 }
 
-// AddSessionMessage добавляет сообщение в сессию и обновляет время активности.
-func (s *Store) AddSessionMessage(ctx context.Context, sessionID int64, role, text, photoFileID, photoDescription string) error {
+// AddSessionTurn сохраняет обе реплики и время активности одним атомарным запросом.
+func (s *Store) AddSessionTurn(ctx context.Context, sessionID int64, question, photoFileID, photoDescription, answer string) error {
 	_, err := s.db.ExecContext(ctx, `
+		WITH active AS (
+			UPDATE chat_sessions SET last_active_at = now()
+			WHERE id = $1 AND closed_at IS NULL RETURNING id
+		)
 		INSERT INTO session_messages (session_id, role, text, photo_file_id, photo_description)
-		VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''))
-	`, sessionID, role, text, photoFileID, photoDescription)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx,
-		`UPDATE chat_sessions SET last_active_at = now() WHERE id = $1`, sessionID)
+		SELECT active.id, turn.role, turn.body, turn.file_id, turn.description
+		FROM active CROSS JOIN (VALUES
+			(1, 'user', $2::text, NULLIF($3, ''), NULLIF($4, '')),
+			(2, 'assistant', $5::text, NULL, NULL)
+		) AS turn(seq,role,body,file_id,description)
+		ORDER BY turn.seq
+	`, sessionID, question, photoFileID, photoDescription, answer)
 	return err
 }
 
