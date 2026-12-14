@@ -2,3 +2,15 @@
 /bin/
 *.log
 .idea/
+
+# Локальные настройки, журналы и материалы объекта
+/catalog.local.json
+/protocol_config.json
+/internal/protocol/protocol_config.json
+/protocol_state.json
+/cases/
+/documents/
+/documents_*/
+/retry/
+/filelist.txt
+*.jsonl

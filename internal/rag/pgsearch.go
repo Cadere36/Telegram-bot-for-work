@@ -86,6 +86,24 @@ func (p *PgSearcher) semantic(ctx context.Context, query string, k int) ([]store
 }
 
 func (p *PgSearcher) Search(ctx context.Context, query string, k int) ([]Chunk, error) {
+	return p.search(ctx, query, k, p.semantic)
+}
+
+// Replay повторяет слияние результатов для диагностики по старому журналу.
+// Из сети ничего не запрашивает, результаты не попадают в кеш боевого поиска.
+func (p *PgSearcher) Replay(ctx context.Context, query string, k int, previous []Chunk) ([]Chunk, error) {
+	return p.search(ctx, query, k, func(context.Context, string, int) ([]store.ChunkResult, error) {
+		hits := make([]store.ChunkResult, len(previous))
+		for i, c := range previous {
+			hits[i] = store.ChunkResult{Source: c.Source, Text: c.Text}
+		}
+		return hits, nil
+	})
+}
+
+type vectorSource func(context.Context, string, int) ([]store.ChunkResult, error)
+
+func (p *PgSearcher) search(ctx context.Context, query string, k int, vectors vectorSource) ([]Chunk, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -100,7 +118,7 @@ func (p *PgSearcher) Search(ctx context.Context, query string, k int) ([]Chunk, 
 	local := p.text(ctx, keywords(observed), k)
 	// Только эта горутина пишет в метрики Polza. SQL-ветки возвращают
 	// собственные результаты через буферизованные каналы.
-	vec, err := p.semantic(ctx, query, k)
+	vec, err := vectors(ctx, query, k)
 	lex, guide := <-local, <-guided
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
