@@ -63,3 +63,27 @@ func TestDeliveryFailureIsBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyLinksUseUTF16AndKeepCitation(t *testing.T) {
+	citations := []string{"ППР РФ № 1479, подп. «б» п. 27", "ППР РФ № 1479, п. 28", "СП 484.1311500.2020, п. 6.6.7"}
+	part := "[2/3]\n🔎 Описание\n• " + strings.Join(citations, "\n• ") + "\n→ Действие.\n• ППР РФ № 1479, п. 159\n• СП 484.1311500.2020, п. 6.7.1"
+	msg := replyMessage(42, part)
+	if msg.Text != part || !msg.DisableWebPagePreview || len(msg.Entities) != 3 {
+		t.Fatalf("%+v", msg)
+	}
+	encoded := utf16.Encode([]rune(part))
+	for i, entity := range msg.Entities {
+		got := string(utf16.Decode(encoded[entity.Offset : entity.Offset+entity.Length]))
+		want := pprGeneralURL
+		if i == 2 {
+			want = sp484SectionURL
+		}
+		if got != citations[i] || entity.Type != "text_link" || entity.URL != want {
+			t.Errorf("%s %+v", got, entity)
+		}
+	}
+	plain := replyMessage(42, "Обычный текст\n• ППР РФ № 1479, п. 37 https://invalid.example")
+	if len(plain.Entities) != 0 || plain.DisableWebPagePreview {
+		t.Fatal(plain)
+	}
+}

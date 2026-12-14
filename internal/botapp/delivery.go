@@ -7,9 +7,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
@@ -106,9 +108,38 @@ func sendParts(text string, send func(string) error, wait func(time.Duration)) (
 	return len(parts), nil
 }
 
+// Ссылка ведёт на проверенный раздел с сохранением точного номера
+// в тексте. Для остальных документов оставляем обычную ссылку-цитату.
+// Модель не управляет URL, поэтому разметка HTML/Markdown не нужна.
+const (
+	pprGeneralURL   = "https://www.consultant.ru/document/cons_doc_LAW_363263/b11c1bbb813db6f4226f2a435e143d8a55401128/"
+	sp484SectionURL = "https://www.consultant.ru/document/cons_doc_LAW_376143/2616829d467651d1a60acb9b7c4fbcb59ef391ca/"
+)
+
+var linkedCitation = regexp.MustCompile(`(?m)^• (ППР РФ № 1479, (?:подп\. «[а-яё]» )?п\. (?:[1-9]|[1-5]\d|6[0-4])|СП 484\.1311500\.2020, п\. 6\.6\.\d+)$`)
+
+func replyMessage(chatID int64, part string) tgbotapi.MessageConfig {
+	msg := tgbotapi.NewMessage(chatID, part)
+	// Telegram отсчитывает позиции в UTF-16 с учётом номера части.
+	for _, m := range linkedCitation.FindAllStringSubmatchIndex(part, -1) {
+		citation := part[m[2]:m[3]]
+		url := pprGeneralURL
+		if strings.HasPrefix(citation, "СП ") {
+			url = sp484SectionURL
+		}
+		msg.Entities = append(msg.Entities, tgbotapi.MessageEntity{
+			Type: "text_link", URL: url,
+			Offset: len(utf16.Encode([]rune(part[:m[2]]))),
+			Length: len(utf16.Encode([]rune(citation))),
+		})
+	}
+	msg.DisableWebPagePreview = len(msg.Entities) > 0
+	return msg
+}
+
 func (a *App) reply(chatID int64, text string) (int, error) {
 	sent, err := sendParts(text, func(part string) error {
-		_, err := a.bot.Request(tgbotapi.NewMessage(chatID, part))
+		_, err := a.bot.Request(replyMessage(chatID, part))
 		return err
 	}, time.Sleep)
 	if err != nil {
